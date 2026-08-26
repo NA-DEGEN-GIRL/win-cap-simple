@@ -146,7 +146,7 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 (Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
-- `--self-test`: 이미지 캡처·저장 기본 회귀
+- `--self-test`: BMP/PNG 이미지 캡처·저장과 PNG 크기·RGBA 포맷 회귀
 - `--self-test-dxgi`: 같은 프로세스에서 Display Burst 두 번 실행 및 D3D11 캐시 재사용
 - `--self-test-video`: 짧은 실제 녹화, MP4 Finalize, H.264, 짝수 해상도, 타임스탬프, 파일 클립보드 구조
 - `--self-test-video-audio`: 위 검사와 AAC 시스템 오디오 스트림
@@ -304,7 +304,7 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 (Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
-- `--self-test`: baseline image capture and save regression
+- `--self-test`: BMP/PNG capture and save, including PNG dimensions and RGBA format
 - `--self-test-dxgi`: two Display Burst runs in one process, including D3D11 cache reuse
 - `--self-test-video`: short real recording, MP4 Finalize, H.264 stream, even dimensions, timestamps, and file-drop clipboard layout
 - `--self-test-video-audio`: all video checks plus an AAC system-audio stream

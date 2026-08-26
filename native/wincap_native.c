@@ -334,7 +334,7 @@ typedef HRESULT (WINAPI *GetHGlobalFromStreamProc)(LPSTREAM stream, HGLOBAL *mem
 static const GUID g_clsidWicImagingFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
 static const GUID g_iidWicImagingFactory = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
 static const GUID g_wicContainerFormatPng = { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
-static const GUID g_wicPixelFormat32bppBgr = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0e } };
+static const GUID g_wicPixelFormat32bppBgra = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
 
 static HINSTANCE g_instance;
 static HWND g_main;
@@ -747,7 +747,21 @@ static BOOL SaveBmpImage(const WCHAR *path, const BitmapImage *image)
     return SaveBmpBits(path, image->width, image->height, image->stride, image->bits);
 }
 
-static HGLOBAL CreatePngData(const BitmapImage *image, DWORD *sizeOut)
+static void MakeBitmapOpaque(BitmapImage *image)
+{
+    int x;
+    int y;
+    for (y = 0; y < image->height; ++y)
+    {
+        DWORD *row = (DWORD *)((BYTE *)image->bits + y * image->stride);
+        for (x = 0; x < image->width; ++x)
+        {
+            row[x] |= 0xFF000000u;
+        }
+    }
+}
+
+static HGLOBAL CreatePngData(BitmapImage *image, DWORD *sizeOut)
 {
     HMODULE ole32;
     CoInitializeExProc coInitializeEx;
@@ -761,7 +775,7 @@ static HGLOBAL CreatePngData(const BitmapImage *image, DWORD *sizeOut)
     IPropertyBag2 *options = 0;
     IStream *stream = 0;
     HGLOBAL memory = 0;
-    GUID pixelFormat = g_wicPixelFormat32bppBgr;
+    GUID pixelFormat = g_wicPixelFormat32bppBgra;
     STATSTG streamInfo;
     HRESULT result;
     BOOL shouldUninitialize = FALSE;
@@ -835,8 +849,13 @@ static HGLOBAL CreatePngData(const BitmapImage *image, DWORD *sizeOut)
     {
         result = IWICBitmapFrameEncode_SetPixelFormat(frame, &pixelFormat);
     }
+    if (SUCCEEDED(result) && !InlineIsEqualGUID(&pixelFormat, &g_wicPixelFormat32bppBgra))
+    {
+        result = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    }
     if (SUCCEEDED(result))
     {
+        MakeBitmapOpaque(image);
         result = IWICBitmapFrameEncode_WritePixels(frame, (UINT)image->height, (UINT)image->stride, pixelBytes, (BYTE *)image->bits);
     }
     if (SUCCEEDED(result))
@@ -873,7 +892,7 @@ static HGLOBAL CreatePngData(const BitmapImage *image, DWORD *sizeOut)
     return ok ? memory : 0;
 }
 
-static BOOL SavePngImage(const WCHAR *path, const BitmapImage *image)
+static BOOL SavePngImage(const WCHAR *path, BitmapImage *image)
 {
     HGLOBAL memory;
     BYTE *bytes;
@@ -910,6 +929,22 @@ static BOOL SavePngImage(const WCHAR *path, const BitmapImage *image)
         DeleteFileW(path);
     }
     return ok;
+}
+
+static BOOL IsExpectedPngHeader(const BYTE *bytes, DWORD size, DWORD width, DWORD height)
+{
+    DWORD encodedWidth;
+    DWORD encodedHeight;
+    if (!bytes || size < 26)
+    {
+        return FALSE;
+    }
+    encodedWidth = ((DWORD)bytes[16] << 24) | ((DWORD)bytes[17] << 16) | ((DWORD)bytes[18] << 8) | bytes[19];
+    encodedHeight = ((DWORD)bytes[20] << 24) | ((DWORD)bytes[21] << 16) | ((DWORD)bytes[22] << 8) | bytes[23];
+    return bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+        bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A &&
+        bytes[12] == 0x49 && bytes[13] == 0x48 && bytes[14] == 0x44 && bytes[15] == 0x52 &&
+        encodedWidth == width && encodedHeight == height && bytes[24] == 8 && bytes[25] == 6;
 }
 
 static HGLOBAL CreateClipboardDib(const BitmapImage *image)
@@ -4909,7 +4944,7 @@ static int RunSelfTest(void)
     BitmapImage loaded;
     HGLOBAL png;
     BYTE *pngBytes;
-    BYTE pngSignature[8];
+    BYTE pngHeader[26];
     HANDLE pngFile;
     DWORD pngSize;
     DWORD bytesRead;
@@ -4931,9 +4966,7 @@ static int RunSelfTest(void)
     ok = ok && loaded.width == 8 && loaded.height == 8;
     png = CreatePngData(&image, &pngSize);
     pngBytes = png ? (BYTE *)GlobalLock(png) : 0;
-    ok = ok && pngBytes && pngSize >= 8 && GlobalSize(png) >= pngSize &&
-        pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47 &&
-        pngBytes[4] == 0x0D && pngBytes[5] == 0x0A && pngBytes[6] == 0x1A && pngBytes[7] == 0x0A;
+    ok = ok && pngBytes && GlobalSize(png) >= pngSize && IsExpectedPngHeader(pngBytes, pngSize, 8, 8);
     if (pngBytes) GlobalUnlock(png);
     if (png) GlobalFree(png);
     lstrcpyW(path, folder);
@@ -4941,20 +4974,18 @@ static int RunSelfTest(void)
     ok = ok && SavePngImage(path, &image);
     pngFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     bytesRead = 0;
-    ZeroMemory(pngSignature, sizeof(pngSignature));
+    ZeroMemory(pngHeader, sizeof(pngHeader));
     if (pngFile != INVALID_HANDLE_VALUE)
     {
-        ok = ok && ReadFile(pngFile, pngSignature, sizeof(pngSignature), &bytesRead, 0) &&
-            bytesRead == sizeof(pngSignature);
+        ok = ok && ReadFile(pngFile, pngHeader, sizeof(pngHeader), &bytesRead, 0) &&
+            bytesRead == sizeof(pngHeader);
         CloseHandle(pngFile);
     }
     else
     {
         ok = FALSE;
     }
-    ok = ok &&
-        pngSignature[0] == 0x89 && pngSignature[1] == 0x50 && pngSignature[2] == 0x4E && pngSignature[3] == 0x47 &&
-        pngSignature[4] == 0x0D && pngSignature[5] == 0x0A && pngSignature[6] == 0x1A && pngSignature[7] == 0x0A;
+    ok = ok && IsExpectedPngHeader(pngHeader, bytesRead, 8, 8);
     DeleteFileW(path);
     FreeBitmapImage(&image);
     FreeBitmapImage(&loaded);

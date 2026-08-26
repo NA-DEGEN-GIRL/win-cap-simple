@@ -54,6 +54,7 @@ Exit code `0` means pass. The DXGI test runs Display Burst twice. Video tests cr
 - `/NODEFAULTLIB` + custom `wWinMainCRTStartup` entry. **No CRT headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). Hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by intrinsic lowering — do not delete.
 - DLL loading must use `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
 - Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add startup-time codec imports or bundled codecs.
+- PNG encoding must request `GUID_WICPixelFormat32bppBGRA`, force DIB alpha bytes to `0xFF`, and reject any format renegotiation. `32bppBGR` can silently negotiate to 24bpp BGR while the source retains a four-byte stride, corrupting colors and horizontal sampling.
 - Binary size baseline is about 95 KB and must stay below 192 KiB. Verify after touching `build-native.ps1` flags. Current flags: `/O1 /Os /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
 
 ### Live video recorder
