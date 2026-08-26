@@ -4,13 +4,13 @@ Repo-specific guidance for AI agents. Read this before editing.
 
 ## What this project is
 
-Lightweight Windows screenshot/burst-capture tool. The goal is faster cold start than Snipping Tool / ShareX. Three build paths exist; **native (C) is the fast path** — the others are kept for compatibility and to reduce JIT cost.
+Lightweight Windows screenshot, burst-capture, and MP4 screen-recording tool. The goal is faster cold start than Snipping Tool / ShareX. Three build paths exist; **native (C) is the fast path** — the others are kept for compatibility and to reduce JIT cost. Live recording is native-only.
 
 ## Builds
 
 | Build | Script | Output | Notes |
 |---|---|---|---|
-| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~30 KB) | `/NODEFAULTLIB`, no CRT. The target for capture changes. |
+| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~95 KB) | `/NODEFAULTLIB`, no CRT. Primary build with live MP4. |
 | .NET Framework | `build.ps1` | `build\netfx\ㅋㅊ.exe` (~37 KB) | Builds with system `csc.exe`, no SDK needed. |
 | .NET 10 R2R | `build-dotnet.ps1` | `build\dotnet-r2r\ㅋㅊ.exe` | Requires .NET 10 SDK. |
 
@@ -19,7 +19,9 @@ Native build requires Visual Studio Build Tools (`Microsoft.VisualStudio.Compone
 ## File layout
 
 ```
-native/wincap_native.c    Native build, single C file (~2.5k LOC)
+native/wincap_native.c    Native UI, image/burst capture, clipboard, self-tests
+native/video_capture.c    Lazy DXGI/D3D11/Media Foundation/WASAPI recorder
+native/video_capture.h    Recorder state, config, result, and WM_APP contract
 native/wincap_native.rc   Icon resource (built by rc.exe)
 src/                      .NET WinForms sources
   Program.cs              Managed entry point
@@ -43,26 +45,41 @@ tools/make-icon.ps1       Icon generator
 
 ## Self-tests
 
-Run before committing capture-path changes.
+Run before committing capture-path changes. Native GUI-subsystem executables must be launched with `Start-Process -Wait` so the exit code is real.
 
 ```powershell
-.\build\ㅋㅊ.exe --self-test
-.\build\ㅋㅊ.exe --self-test-dxgi
-.\build\netfx\ㅋㅊ.exe --self-test
-.\build\dotnet-r2r\ㅋㅊ.exe --self-test
+$exe = Resolve-Path '.\build\ㅋㅊ.exe'
+(Start-Process $exe -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-dxgi' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-audio' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process (Resolve-Path '.\build\netfx\ㅋㅊ.exe') -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process (Resolve-Path '.\build\dotnet-r2r\ㅋㅊ.exe') -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
-Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or second burst failed.
-`--self-test-dxgi` runs display burst twice in one process to verify the D3D11 device cache.
+Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one process. Video tests create and validate a real H.264 MP4; the audio variant also requires AAC system audio. They use a hidden message-only window and do not touch the clipboard.
 
 ## Hard rules
 
-### Native (`native/wincap_native.c`)
+### Native (`native/wincap_native.c`, `native/video_capture.c`)
 
 - Built with `/NODEFAULTLIB` + custom `wWinMainCRTStartup`. **Do not add CRT-dependent headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). The hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by the compiler's intrinsic lowering — do not delete.
 - DLL loading: always `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never plain `LoadLibraryW` (DLL planting hardening).
 - Native disk output stays BMP. Clipboard PNG is allowed through Windows Imaging Component loaded dynamically only on Copy; do not add a startup-time codec import or a bundled codec.
-- Binary size baseline ~30 KB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
+- Binary size baseline is about 95 KB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
+
+### Live video recorder
+
+- Media Foundation, WASAPI, COM, and AVRT are dynamically loaded only from System32 on first Record. They must not appear in the PE import table.
+- The hardware path is DXGI crop -> D3D11 Video Processor BGRA/NV12 -> Media Foundation DXGI sample. Do not add per-frame CPU readback or an unbounded frame queue.
+- The software H.264 fallback is capped at 30 FPS. Full-frame CPU readback is expected there and once after completion for the poster only.
+- `g_videoDeviceCache` persists across recordings. Check `GetDeviceRemovedReason`, invalidate it after duplication/device failures, and audit COM refcounts when editing.
+- The D3D11 device is multithread-protected because Media Foundation and the recorder share it. Removing that protection can hang `IMFSinkWriter::WriteSample`.
+- One encoder thread owns Sink Writer calls. WASAPI uses a fixed two-second ring; its capture thread must be signaled and joined before COM objects or ring memory are released.
+- Active output is `.partial.mp4`; only successful Finalize may rename it to `.mp4`. Failures delete the partial file.
+- MP4 clipboard copy is Unicode `CF_HDROP` plus Preferred DropEffect, not MP4 bytes. Keep the double-NUL file-list terminator.
+- Video controls and indicators must not be initialized at application startup. Preserve lazy loading and cold-start behavior.
 
 ### Burst hot path
 
@@ -98,11 +115,11 @@ Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or seco
 
 ### Adding a capture-path optimization
 1. Decide which build(s) to touch. Native is the fast path; changes there have the largest impact.
-2. Run all four self-tests after the change. `--self-test-dxgi` exercises the D3D11 cache reuse path.
+2. Run all seven self-tests after the change: five native tests and the two managed baseline tests. `--self-test-dxgi` exercises burst cache reuse; video tests exercise hardware-preferred MP4, AAC, and forced software fallback.
 3. If the change affects timing (intervals, priorities, sleeps), test with a real burst — self-tests run a 1-frame burst and won't catch jitter regressions.
 
 ### Adding a UI control to the native build
-- Define a unique `IDC_*` constant (current range 1001–1014).
+- Define a unique `IDC_*` constant (current range 1001–1025).
 - Create the HWND in `CreateMainControls`.
 - Add layout in `LayoutMain`. The toolbar wraps when the window is narrow — verify wrapping behavior.
 - Wire up `WM_COMMAND` handling in `MainProc`.
@@ -113,10 +130,10 @@ README is bilingual (Korean + English) with parallel sections. When editing, upd
 ## What's intentionally not done
 
 - **Windows Graphics Capture (WGC)**: not used. WinRT interop in `/NODEFAULTLIB` C is expensive (HSTRING, IInspectable, async handlers, ~500–800 LOC of glue). The real win would be window-mode correctness (occluded windows, hardware overlays) — not speed. If pursuing, do it in the R2R build via `Windows.SDK.Contracts` projection, not native.
-- **DXGI for window/rectangle modes**: not implemented. Would require monitor-bounds detection, ROI crop, and cross-monitor split handling. The current GDI path is the deliberate trade-off.
+- **DXGI burst for window/rectangle modes**: not implemented. Display Burst is accelerated; live video separately supports Rectangle ROI and Display targets through DXGI.
 - **Frame-skip / delta detection**: not implemented. Reasonable next step if burst storage becomes an issue (xxhash 4×4 downsample compare).
 - **Tray-resident / pre-warm mode**: explicitly called out in README as the strongest cold-start option but not implemented. Architecturally larger than any capture-path optimization.
-- **WM_DISPLAYCHANGE handler**: not implemented. The `bounds`-keyed DXGI cache naturally invalidates on resolution change, and `DuplicateOutput` failure self-heals. Adding the handler is nice-to-have, not required.
+- **WM_DISPLAYCHANGE handler**: not implemented. Bounds changes invalidate caches naturally; duplication/device failures explicitly discard the video cache for the next recording.
 
 ## Bilingual user communication
 
