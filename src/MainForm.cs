@@ -16,6 +16,7 @@ namespace WinCapSimple
         private readonly ToolStripComboBox _delayCombo = new ToolStripComboBox();
         private readonly ToolStripComboBox _widthCombo = new ToolStripComboBox();
         private readonly ToolStripButton _markerButton = new ToolStripButton("Marker");
+        private readonly ToolStripButton _clipboardFormatButton = new ToolStripButton("Clip: PNG");
         private readonly ToolStripStatusLabel _status = new ToolStripStatusLabel();
 
         private Bitmap _clipboardImage;
@@ -134,6 +135,11 @@ namespace WinCapSimple
             ToolStripButton copyButton = new ToolStripButton("Copy");
             copyButton.Click += delegate { CopyCurrent(true); };
 
+            _clipboardFormatButton.CheckOnClick = true;
+            _clipboardFormatButton.Checked = true;
+            _clipboardFormatButton.ToolTipText = "Clipboard image format";
+            _clipboardFormatButton.CheckedChanged += delegate { UpdateClipboardFormat(); };
+
             ToolStripButton saveButton = new ToolStripButton("Save");
             saveButton.Click += delegate { SaveCurrent(); };
 
@@ -194,6 +200,7 @@ namespace WinCapSimple
             toolStrip.Items.Add(viewBurstButton);
             toolStrip.Items.Add(new ToolStripSeparator());
             toolStrip.Items.Add(copyButton);
+            toolStrip.Items.Add(_clipboardFormatButton);
             toolStrip.Items.Add(saveButton);
             toolStrip.Items.Add(new ToolStripSeparator());
             toolStrip.Items.Add(rotateLeftButton);
@@ -272,6 +279,14 @@ namespace WinCapSimple
             {
                 _canvas.MarkerWidth = width;
             }
+        }
+
+        private void UpdateClipboardFormat()
+        {
+            bool png = _clipboardFormatButton.Checked;
+            ClipboardUtil.PreferredFormat = png ? ClipboardImageFormat.Png : ClipboardImageFormat.Bitmap;
+            _clipboardFormatButton.Text = png ? "Clip: PNG" : "Clip: BMP";
+            SetStatus(png ? "Clipboard format: PNG." : "Clipboard format: BMP.");
         }
 
         private void TransformCurrent(RotateFlipType rotateFlipType, string status)
@@ -530,7 +545,9 @@ namespace WinCapSimple
                 nextClipboardImage = null;
                 if (userVisible)
                 {
-                    SetStatus("Copied to clipboard.");
+                    SetStatus(ClipboardUtil.PreferredFormat == ClipboardImageFormat.Png
+                        ? "Copied PNG to clipboard."
+                        : "Copied BMP to clipboard.");
                 }
             }
             catch (Exception ex)

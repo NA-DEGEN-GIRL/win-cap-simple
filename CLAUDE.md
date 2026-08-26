@@ -30,7 +30,7 @@ src/                      .NET WinForms sources
   BurstViewerForm.cs      Burst-frame chooser
   BurstSettingsDialog.cs  Burst duration/interval input
   AnnotatingCanvas.cs     Image preview + marker strokes
-  ClipboardUtil.cs        Bitmap+DIB clipboard formats
+  ClipboardUtil.cs        PNG + bitmap/DIB clipboard formats
   WindowPickerDialog.cs   Window-mode picker
   SelfTest.cs             --self-test for managed builds
   WinCapSimple.csproj     net10-windows TFM (R2R build only)
@@ -61,7 +61,7 @@ Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or seco
 
 - Built with `/NODEFAULTLIB` + custom `wWinMainCRTStartup`. **Do not add CRT-dependent headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). The hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by the compiler's intrinsic lowering — do not delete.
 - DLL loading: always `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never plain `LoadLibraryW` (DLL planting hardening).
-- Output format: BMP. Adding PNG would pull in `gdiplus` or a third-party encoder — that defeats the no-codec design. If you need compression, propose it as a separate discussion.
+- Native disk output stays BMP. Clipboard PNG is allowed through Windows Imaging Component loaded dynamically only on Copy; do not add a startup-time codec import or a bundled codec.
 - Binary size baseline ~30 KB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
 
 ### Burst hot path
@@ -91,8 +91,8 @@ Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or seco
 ### Managed builds (`src/`)
 
 - `FastCaptureScope` no longer sets `GCLatencyMode.LowLatency`. Don't restore it — it caused LOH pressure issues in long bursts. If you need a managed no-GC region, propose `GC.TryStartNoGCRegion` with sizing logic instead.
-- Managed builds save PNG, native saves BMP. This asymmetry is intentional (no codec dep in native).
-- Clipboard copy publishes both `Bitmap` and DIB formats for broad paste compatibility — see `ClipboardUtil.cs`.
+- Managed builds save PNG, native saves BMP. Clipboard copy defaults to PNG in both builds, with DIB fallback for compatibility.
+- PNG clipboard mode publishes registered `PNG` data first plus bitmap/DIB fallback; BMP mode publishes bitmap/DIB only — see `ClipboardUtil.cs`.
 
 ## Common task patterns
 

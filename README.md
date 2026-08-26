@@ -68,7 +68,8 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms publish
 - 연사 캡처: 임시 폴더에 프레임 저장 후 보기에서 선택
 - 연사 캡처를 MP4 또는 GIF로 내보내기
 - 네이티브 연사 중 캡처 영역 외곽선 표시
-- Ctrl+C로 현재 캡처 복사, 넓은 붙여넣기 호환성을 위해 bitmap/DIB 포맷 제공
+- Ctrl+C로 현재 캡처 복사. 기본은 PNG이며 `Clip: PNG/BMP` 토글로 형식 전환
+- PNG 복사 시 실제 PNG 데이터와 호환용 DIB fallback을 함께 제공
 - 캡처된 이미지 회전, 가로 대칭, 세로 대칭
 - 마커 도구와 1/3/6/10/16/24 px 굵기 선택
 - Layered 캡처 토글: 투명/오버레이 창 포함이 필요할 때만 사용
@@ -101,6 +102,7 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms publish
 - 네이티브 버전은 콜드 스타트 우선입니다.
 - 아이콘은 압축 ICO 리소스로 포함되며 실행 성능에 의미 있는 영향을 주지 않습니다.
 - 캡처 직후 자동 클립보드 합성을 하지 않고, Ctrl+C 또는 Copy 시점에만 합성합니다.
+- 네이티브 PNG 인코더는 복사할 때만 Windows Imaging Component를 동적 로드하므로 콜드 스타트에는 영향을 주지 않습니다.
 - 연사 캡처는 캡처 버퍼와 GDI 리소스를 재사용합니다.
 - MP4/GIF 인코딩은 캡처 이후 사용자가 요청할 때만 실행되므로 burst 캡처 성능에는 영향을 주지 않습니다.
 - 네이티브 연사 캡처는 burst 중 1ms 타이머 해상도, 높은 스케줄링 우선순위, 단일 RAM 프레임 블록, 픽셀 재복사 없는 BMP 저장 경로를 사용합니다.
@@ -224,7 +226,8 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms publish
 - Burst capture: saves frames to temp storage and lets you pick one later
 - Export burst captures to MP4 or GIF
 - Native burst shows a capture-area outline while recording
-- Ctrl+C copies the current capture and publishes bitmap/DIB formats for broad paste compatibility
+- Ctrl+C copies the current capture; PNG is the default and the `Clip: PNG/BMP` toggle switches formats
+- PNG copy publishes real PNG data plus a DIB fallback for paste compatibility
 - Rotate captured images and flip them horizontally or vertically
 - Marker tool with 1/3/6/10/16/24 px width options
 - Layered capture toggle: enable only when transparent or overlay windows must be included
@@ -257,6 +260,7 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms publish
 - The native build is the preferred cold-start path.
 - The icon is embedded as a compressed ICO resource and should not meaningfully affect runtime performance.
 - Clipboard flattening runs only on Ctrl+C or Copy, not immediately after capture.
+- The native PNG encoder dynamically loads Windows Imaging Component only when copying, so it does not affect cold start.
 - Burst capture reuses capture buffers and GDI resources.
 - MP4/GIF encoding runs only after capture when requested, so it does not affect burst capture performance.
 - Native burst capture uses 1ms timer resolution, elevated scheduling priority, one contiguous RAM frame block, and a BMP save path that avoids extra pixel copies.

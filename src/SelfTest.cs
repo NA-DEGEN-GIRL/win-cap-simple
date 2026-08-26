@@ -22,6 +22,17 @@ namespace WinCapSimple
                     {
                         return 2;
                     }
+
+                    using (MemoryStream png = ClipboardUtil.CreatePngStream(bitmap))
+                    {
+                        byte[] signature = new byte[8];
+                        if (png.Read(signature, 0, signature.Length) != signature.Length ||
+                            signature[0] != 0x89 || signature[1] != 0x50 || signature[2] != 0x4E || signature[3] != 0x47 ||
+                            signature[4] != 0x0D || signature[5] != 0x0A || signature[6] != 0x1A || signature[7] != 0x0A)
+                        {
+                            return 6;
+                        }
+                    }
                 }
 
                 folder = CaptureService.CreateBurstFolder();

@@ -47,7 +47,7 @@ Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or seco
 
 - `/NODEFAULTLIB` + custom `wWinMainCRTStartup` entry. **No CRT headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). Hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by intrinsic lowering — do not delete.
 - DLL loading must use `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- Output is BMP. Do not introduce PNG/codec dependencies in native.
+- Native disk output stays BMP. Clipboard PNG uses Windows Imaging Component loaded dynamically only on Copy; do not add startup-time codec imports or bundled codecs.
 - Binary size baseline ~30 KB. Verify after touching `build-native.ps1` flags. Current flags: `/O1 /Os /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
 
 ### Burst loop
@@ -77,8 +77,8 @@ Exit codes: `0` pass, `1` capture/save failed, `2` DXGI path did not run or seco
 ### Managed builds (`src/`)
 
 - `FastCaptureScope` deliberately does **not** set `GCLatencyMode.LowLatency` — it caused LOH pressure on long bursts. Use `GC.TryStartNoGCRegion` with explicit sizing if a no-GC region is required.
-- Managed builds save PNG; native saves BMP. Intentional asymmetry.
-- Clipboard copy publishes both `Bitmap` and DIB formats — see `ClipboardUtil.cs`.
+- Managed builds save PNG; native saves BMP. Clipboard copy defaults to PNG in both builds, with DIB fallback.
+- PNG clipboard mode publishes registered `PNG` data first plus bitmap/DIB fallback; BMP mode publishes bitmap/DIB only — see `ClipboardUtil.cs`.
 
 ## Editing patterns
 

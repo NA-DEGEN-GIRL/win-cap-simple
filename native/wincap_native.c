@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
+#include <objidl.h>
+#include <wincodec.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -66,6 +68,7 @@ void *__cdecl memcpy(void *destination, const void *source, size_t size)
 #define IDC_FLIP_H 1017
 #define IDC_FLIP_V 1018
 #define IDC_WIDTH_LABEL 1019
+#define IDC_CLIPBOARD_FORMAT 1020
 
 #define IDC_PICK_LIST 2001
 #define IDC_PICK_OK 2002
@@ -251,6 +254,16 @@ typedef MMRESULT (WINAPI *TimeBeginPeriodProc)(UINT period);
 typedef MMRESULT (WINAPI *TimeEndPeriodProc)(UINT period);
 typedef HANDLE (WINAPI *AvSetMmThreadCharacteristicsProc)(LPCWSTR taskName, LPDWORD taskIndex);
 typedef BOOL (WINAPI *AvRevertMmThreadCharacteristicsProc)(HANDLE handle);
+typedef HRESULT (WINAPI *CoInitializeExProc)(LPVOID reserved, DWORD coInit);
+typedef void (WINAPI *CoUninitializeProc)(void);
+typedef HRESULT (WINAPI *CoCreateInstanceProc)(REFCLSID classId, LPUNKNOWN outer, DWORD classContext, REFIID interfaceId, LPVOID *object);
+typedef HRESULT (WINAPI *CreateStreamOnHGlobalProc)(HGLOBAL memory, BOOL deleteOnRelease, LPSTREAM *stream);
+typedef HRESULT (WINAPI *GetHGlobalFromStreamProc)(LPSTREAM stream, HGLOBAL *memory);
+
+static const GUID g_clsidWicImagingFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+static const GUID g_iidWicImagingFactory = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+static const GUID g_wicContainerFormatPng = { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
+static const GUID g_wicPixelFormat32bppBgr = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0e } };
 
 static HINSTANCE g_instance;
 static HWND g_main;
@@ -260,6 +273,7 @@ static Stroke *g_strokes;
 static Stroke *g_activeStroke;
 static BOOL g_markerEnabled;
 static BOOL g_includeLayeredWindows;
+static BOOL g_clipboardPng = TRUE;
 static BOOL g_lastBurstUsedDxgi;
 static COLORREF g_markerColor = RGB(232, 43, 43);
 static int g_markerWidth = 6;
@@ -645,6 +659,117 @@ static BOOL SaveBmpImage(const WCHAR *path, const BitmapImage *image)
     return SaveBmpBits(path, image->width, image->height, image->stride, image->bits);
 }
 
+static HGLOBAL CreateClipboardPng(const BitmapImage *image)
+{
+    HMODULE ole32;
+    CoInitializeExProc coInitializeEx;
+    CoUninitializeProc coUninitialize;
+    CoCreateInstanceProc coCreateInstance;
+    CreateStreamOnHGlobalProc createStreamOnHGlobal;
+    GetHGlobalFromStreamProc getHGlobalFromStream;
+    IWICImagingFactory *factory = 0;
+    IWICBitmapEncoder *encoder = 0;
+    IWICBitmapFrameEncode *frame = 0;
+    IPropertyBag2 *options = 0;
+    IStream *stream = 0;
+    HGLOBAL memory = 0;
+    GUID pixelFormat = g_wicPixelFormat32bppBgr;
+    HRESULT result;
+    BOOL shouldUninitialize = FALSE;
+    BOOL ok = FALSE;
+    UINT pixelBytes;
+
+    if (!image || !image->bits || image->width <= 0 || image->height <= 0 || image->stride <= 0 ||
+        (SIZE_T)image->stride * (SIZE_T)image->height > 0xFFFFFFFFu)
+    {
+        return 0;
+    }
+    pixelBytes = (UINT)((SIZE_T)image->stride * (SIZE_T)image->height);
+
+    ole32 = LoadLibraryExW(L"ole32.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ole32)
+    {
+        return 0;
+    }
+    coInitializeEx = (CoInitializeExProc)GetProcAddress(ole32, "CoInitializeEx");
+    coUninitialize = (CoUninitializeProc)GetProcAddress(ole32, "CoUninitialize");
+    coCreateInstance = (CoCreateInstanceProc)GetProcAddress(ole32, "CoCreateInstance");
+    createStreamOnHGlobal = (CreateStreamOnHGlobalProc)GetProcAddress(ole32, "CreateStreamOnHGlobal");
+    getHGlobalFromStream = (GetHGlobalFromStreamProc)GetProcAddress(ole32, "GetHGlobalFromStream");
+    if (!coInitializeEx || !coUninitialize || !coCreateInstance || !createStreamOnHGlobal || !getHGlobalFromStream)
+    {
+        FreeLibrary(ole32);
+        return 0;
+    }
+
+    result = coInitializeEx(0, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(result))
+    {
+        shouldUninitialize = TRUE;
+    }
+    else if (result != RPC_E_CHANGED_MODE)
+    {
+        FreeLibrary(ole32);
+        return 0;
+    }
+
+    result = createStreamOnHGlobal(0, FALSE, &stream);
+    if (SUCCEEDED(result))
+    {
+        result = coCreateInstance(&g_clsidWicImagingFactory, 0, CLSCTX_INPROC_SERVER, &g_iidWicImagingFactory, (LPVOID *)&factory);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICImagingFactory_CreateEncoder(factory, &g_wicContainerFormatPng, 0, &encoder);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapEncoder_CreateNewFrame(encoder, &frame, &options);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapFrameEncode_Initialize(frame, options);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapFrameEncode_SetSize(frame, (UINT)image->width, (UINT)image->height);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapFrameEncode_SetPixelFormat(frame, &pixelFormat);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapFrameEncode_WritePixels(frame, (UINT)image->height, (UINT)image->stride, pixelBytes, (BYTE *)image->bits);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapFrameEncode_Commit(frame);
+    }
+    if (SUCCEEDED(result))
+    {
+        result = IWICBitmapEncoder_Commit(encoder);
+    }
+    if (SUCCEEDED(result) && SUCCEEDED(getHGlobalFromStream(stream, &memory)))
+    {
+        ok = TRUE;
+    }
+
+    if (options) IPropertyBag2_Release(options);
+    if (frame) IWICBitmapFrameEncode_Release(frame);
+    if (encoder) IWICBitmapEncoder_Release(encoder);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (stream) IStream_Release(stream);
+    if (!ok && memory) GlobalFree(memory);
+    if (shouldUninitialize) coUninitialize();
+    FreeLibrary(ole32);
+    return ok ? memory : 0;
+}
+
 static HGLOBAL CreateClipboardDib(const BitmapImage *image)
 {
     HGLOBAL memory;
@@ -707,8 +832,11 @@ static HGLOBAL CreateClipboardDib(const BitmapImage *image)
 static int CopyBitmapImageToClipboard(HWND owner, BitmapImage *image)
 {
     HGLOBAL dib;
+    HGLOBAL png;
     HANDLE bitmapResult;
     HANDLE dibResult;
+    HANDLE pngResult;
+    UINT pngFormat;
     int ok;
 
     if (!image || !image->bitmap || !image->bits)
@@ -717,11 +845,17 @@ static int CopyBitmapImageToClipboard(HWND owner, BitmapImage *image)
     }
 
     dib = CreateClipboardDib(image);
+    png = g_clipboardPng ? CreateClipboardPng(image) : 0;
+    pngFormat = g_clipboardPng ? RegisterClipboardFormatW(L"PNG") : 0;
     if (!OpenClipboard(owner))
     {
         if (dib)
         {
             GlobalFree(dib);
+        }
+        if (png)
+        {
+            GlobalFree(png);
         }
         return 2;
     }
@@ -733,10 +867,28 @@ static int CopyBitmapImageToClipboard(HWND owner, BitmapImage *image)
         {
             GlobalFree(dib);
         }
+        if (png)
+        {
+            GlobalFree(png);
+        }
         return 0;
     }
 
-    bitmapResult = SetClipboardData(CF_BITMAP, image->bitmap);
+    pngResult = 0;
+    if (png && pngFormat)
+    {
+        pngResult = SetClipboardData(pngFormat, png);
+        if (pngResult)
+        {
+            png = 0;
+        }
+    }
+
+    bitmapResult = 0;
+    if (!g_clipboardPng)
+    {
+        bitmapResult = SetClipboardData(CF_BITMAP, image->bitmap);
+    }
     if (bitmapResult)
     {
         image->bitmap = 0;
@@ -757,9 +909,21 @@ static int CopyBitmapImageToClipboard(HWND owner, BitmapImage *image)
     {
         GlobalFree(dib);
     }
+    if (png)
+    {
+        GlobalFree(png);
+    }
 
-    ok = bitmapResult || dibResult;
-    return ok ? 1 : 0;
+    ok = pngResult || bitmapResult || dibResult;
+    if (!ok)
+    {
+        return 0;
+    }
+    if (g_clipboardPng && !pngResult)
+    {
+        return 3;
+    }
+    return 1;
 }
 
 static BOOL CaptureRectToImage(RECT bounds, BitmapImage *image)
@@ -1129,11 +1293,15 @@ static void CopyCurrentImage(void)
     copyResult = CopyBitmapImageToClipboard(g_main, &flat);
     if (copyResult == 1)
     {
-        SetStatusText(L"Copied to clipboard.");
+        SetStatusText(g_clipboardPng ? L"Copied PNG to clipboard." : L"Copied BMP to clipboard.");
     }
     else if (copyResult == 2)
     {
         SetStatusText(L"Clipboard is busy.");
+    }
+    else if (copyResult == 3)
+    {
+        SetStatusText(L"PNG encoding failed; copied BMP fallback.");
     }
     else
     {
@@ -3007,11 +3175,15 @@ static void ViewerCopySelected(BurstViewerState *state)
         copyResult = CopyBitmapImageToClipboard(state->hwnd, &image);
         if (copyResult == 1)
         {
-            SetWindowTextW(state->hwnd, L"Burst Viewer - copied");
+            SetWindowTextW(state->hwnd, g_clipboardPng ? L"Burst Viewer - copied PNG" : L"Burst Viewer - copied BMP");
         }
         else if (copyResult == 2)
         {
             SetWindowTextW(state->hwnd, L"Burst Viewer - clipboard busy");
+        }
+        else if (copyResult == 3)
+        {
+            SetWindowTextW(state->hwnd, L"Burst Viewer - copied BMP fallback");
         }
         else
         {
@@ -3356,6 +3528,7 @@ static void LayoutMain(HWND hwnd)
     LayoutControlWrapped(g_controls[IDC_BURST - 1000], &x, &y, 64, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_VIEW_BURST - 1000], &x, &y, 82, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_COPY - 1000], &x, &y, 62, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_CLIPBOARD_FORMAT - 1000], &x, &y, 76, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_SAVE - 1000], &x, &y, 62, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_ROTATE_LEFT - 1000], &x, &y, 58, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_ROTATE_RIGHT - 1000], &x, &y, 58, 28, client.right);
@@ -3412,6 +3585,8 @@ static void CreateMainControls(HWND hwnd)
     CreateControl(hwnd, L"BUTTON", L"Burst", BS_PUSHBUTTON, IDC_BURST);
     CreateControl(hwnd, L"BUTTON", L"View", BS_PUSHBUTTON, IDC_VIEW_BURST);
     CreateControl(hwnd, L"BUTTON", L"Copy", BS_PUSHBUTTON, IDC_COPY);
+    CreateControl(hwnd, L"BUTTON", L"Clip: PNG", BS_AUTOCHECKBOX | BS_PUSHLIKE, IDC_CLIPBOARD_FORMAT);
+    SendMessageW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], BM_SETCHECK, BST_CHECKED, 0);
     CreateControl(hwnd, L"BUTTON", L"Save", BS_PUSHBUTTON, IDC_SAVE);
     CreateControl(hwnd, L"BUTTON", L"Rot L", BS_PUSHBUTTON, IDC_ROTATE_LEFT);
     CreateControl(hwnd, L"BUTTON", L"Rot R", BS_PUSHBUTTON, IDC_ROTATE_RIGHT);
@@ -3521,6 +3696,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         if (LOWORD(wParam) == IDC_COPY)
         {
             CopyCurrentImage();
+            return 0;
+        }
+        if (LOWORD(wParam) == IDC_CLIPBOARD_FORMAT)
+        {
+            g_clipboardPng = SendMessageW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SetWindowTextW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], g_clipboardPng ? L"Clip: PNG" : L"Clip: BMP");
+            SetStatusText(g_clipboardPng ? L"Clipboard format: PNG." : L"Clipboard format: BMP.");
             return 0;
         }
         if (LOWORD(wParam) == IDC_SAVE)
@@ -3719,6 +3901,8 @@ static int RunSelfTest(void)
     WCHAR path[MAX_PATH];
     BitmapImage image;
     BitmapImage loaded;
+    HGLOBAL png;
+    BYTE *pngBytes;
     int saved;
     BOOL ok;
     bounds.left = 0;
@@ -3735,6 +3919,13 @@ static int RunSelfTest(void)
     ok = ok && SaveBmpImage(path, &image);
     ok = ok && LoadBmpImage(path, &loaded);
     ok = ok && loaded.width == 8 && loaded.height == 8;
+    png = CreateClipboardPng(&image);
+    pngBytes = png ? (BYTE *)GlobalLock(png) : 0;
+    ok = ok && pngBytes && GlobalSize(png) >= 8 &&
+        pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47 &&
+        pngBytes[4] == 0x0D && pngBytes[5] == 0x0A && pngBytes[6] == 0x1A && pngBytes[7] == 0x0A;
+    if (pngBytes) GlobalUnlock(png);
+    if (png) GlobalFree(png);
     FreeBitmapImage(&image);
     FreeBitmapImage(&loaded);
     DeleteFileW(path);
