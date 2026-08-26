@@ -9,6 +9,7 @@
 #include <wincodec.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include "video_capture.h"
 
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
@@ -21,8 +22,19 @@
 #pragma function(memset)
 #pragma function(memcpy)
 
-void *__cdecl memset(void *destination, int value, size_t size)
+_Post_equal_to_(destination)
+_At_buffer_(
+    (unsigned char *)destination,
+    _Iter_,
+    size,
+    _Post_satisfies_(((unsigned char *)destination)[_Iter_] == value)
+)
+void *__cdecl memset(
+    _Out_writes_bytes_all_(size) void *destination,
+    _In_ int value,
+    _In_ size_t size)
 {
+#pragma warning(suppress: 6001)
     BYTE *bytes = (BYTE *)destination;
     while (size--)
     {
@@ -31,8 +43,19 @@ void *__cdecl memset(void *destination, int value, size_t size)
     return destination;
 }
 
-void *__cdecl memcpy(void *destination, const void *source, size_t size)
+_Post_equal_to_(destination)
+_At_buffer_(
+    (unsigned char *)destination,
+    _Iter_,
+    size,
+    _Post_satisfies_(((unsigned char *)destination)[_Iter_] == ((unsigned char *)source)[_Iter_])
+)
+void *__cdecl memcpy(
+    _Out_writes_bytes_all_(size) void *destination,
+    _In_reads_bytes_(size) const void *source,
+    _In_ size_t size)
 {
+#pragma warning(suppress: 6001)
     BYTE *dst = (BYTE *)destination;
     const BYTE *src = (const BYTE *)source;
     while (size--)
@@ -48,6 +71,9 @@ void *__cdecl memcpy(void *destination, const void *source, size_t size)
 #define BURST_DIALOG_CLASS L"WinCapNativeBurstDialog"
 #define VIEWER_CLASS L"WinCapNativeBurstViewer"
 #define BURST_MARKER_CLASS L"WinCapNativeBurstMarker"
+#define VIDEO_BORDER_CLASS L"WinCapNativeVideoBorder"
+#define VIDEO_CONTROLLER_CLASS L"WinCapNativeVideoController"
+#define VIDEO_TEST_CLASS L"WinCapNativeVideoTest"
 
 #define IDC_NEW 1001
 #define IDC_MODE 1002
@@ -69,6 +95,11 @@ void *__cdecl memcpy(void *destination, const void *source, size_t size)
 #define IDC_FLIP_V 1018
 #define IDC_WIDTH_LABEL 1019
 #define IDC_CLIPBOARD_FORMAT 1020
+#define IDC_DELAY_LABEL 1021
+#define IDC_FPS 1022
+#define IDC_CURSOR 1023
+#define IDC_RECORD 1024
+#define IDC_FPS_LABEL 1025
 
 #define IDC_PICK_LIST 2001
 #define IDC_PICK_OK 2002
@@ -85,6 +116,9 @@ void *__cdecl memcpy(void *destination, const void *source, size_t size)
 #define IDC_VIEW_CLOSE 4004
 #define IDC_VIEW_MP4 4005
 #define IDC_VIEW_GIF 4006
+
+#define IDC_VIDEO_STOP 5001
+#define VIDEO_COUNTDOWN_TIMER 6001
 
 #define MAX_MONITORS 16
 #define MAX_WINDOWS 256
@@ -103,6 +137,13 @@ typedef enum CaptureMode
     MODE_DISPLAY = 3
 } CaptureMode;
 
+typedef enum CurrentContentKind
+{
+    CONTENT_NONE = 0,
+    CONTENT_IMAGE = 1,
+    CONTENT_VIDEO = 2
+} CurrentContentKind;
+
 typedef struct BitmapImage
 {
     HBITMAP bitmap;
@@ -111,6 +152,15 @@ typedef struct BitmapImage
     int height;
     int stride;
 } BitmapImage;
+
+#pragma pack(push, 2)
+typedef struct BitmapFileHeaderBlock
+{
+    BITMAPFILEHEADER file;
+    BITMAPINFOHEADER info;
+} BitmapFileHeaderBlock;
+#pragma pack(pop)
+typedef char BitmapFileHeaderBlockMustBe54Bytes[(sizeof(BitmapFileHeaderBlock) == 54) ? 1 : -1];
 
 typedef struct PointVec
 {
@@ -200,7 +250,7 @@ typedef struct BurstMarkerState
     int frameCount;
     int completedFrames;
     int intervalMilliseconds;
-    DWORD lastProgressPaintTick;
+    ULONGLONG lastProgressPaintTick;
     WCHAR progressText[64];
 } BurstMarkerState;
 
@@ -249,6 +299,27 @@ typedef struct DxgiDeviceCache
     IDXGIOutput1 *output;
 } DxgiDeviceCache;
 
+typedef struct VideoBorderState
+{
+    RECT virtualBounds;
+    RECT bounds;
+} VideoBorderState;
+
+typedef struct VideoControllerState
+{
+    HWND hwnd;
+    HWND stopButton;
+    WCHAR text[64];
+} VideoControllerState;
+
+typedef struct VideoDropFiles
+{
+    DWORD pFiles;
+    POINT point;
+    BOOL nonClient;
+    BOOL wide;
+} VideoDropFiles;
+
 typedef UINT MMRESULT;
 typedef MMRESULT (WINAPI *TimeBeginPeriodProc)(UINT period);
 typedef MMRESULT (WINAPI *TimeEndPeriodProc)(UINT period);
@@ -274,6 +345,7 @@ static Stroke *g_activeStroke;
 static BOOL g_markerEnabled;
 static BOOL g_includeLayeredWindows;
 static BOOL g_clipboardPng = TRUE;
+static CurrentContentKind g_currentContent;
 static BOOL g_lastBurstUsedDxgi;
 static COLORREF g_markerColor = RGB(232, 43, 43);
 static int g_markerWidth = 6;
@@ -296,9 +368,31 @@ static HMODULE g_avrtModule;
 static AvSetMmThreadCharacteristicsProc g_avSetMmThreadCharacteristics;
 static AvRevertMmThreadCharacteristicsProc g_avRevertMmThreadCharacteristics;
 static DxgiDeviceCache g_dxgiCache;
+static HWND g_videoBorderWindow;
+static HWND g_videoControllerWindow;
+static VideoBorderState g_videoBorderState;
+static VideoControllerState g_videoControllerState;
+static WCHAR g_currentVideoPath[MAX_PATH];
+static ULONGLONG g_currentVideoDuration;
+static UINT g_currentVideoFps;
+static UINT g_currentVideoFrames;
+static UINT g_currentVideoDropped;
+static BOOL g_currentVideoHardware;
+static BOOL g_currentVideoAudio;
+static UINT g_videoCountdownRemaining;
+static int g_videoSelfTestResult;
+static ULONGLONG g_videoSelfTestStartedAt;
+static BOOL g_videoSelfTestHardware;
+static BOOL g_videoSelfTestRequireAudio;
+static BOOL g_videoSelfTestExpectSoftware;
 
 static TimeBeginPeriodProc g_timeBeginPeriod;
 static TimeEndPeriodProc g_timeEndPeriod;
+
+static void UpdateContentControls(void);
+static void UpdateRecordControls(void);
+static void CopyCurrent(void);
+static void SaveCurrent(void);
 
 static int AbsInt(int value)
 {
@@ -606,12 +700,10 @@ static BOOL LoadBmpImage(const WCHAR *path, BitmapImage *image)
 static BOOL SaveBmpBits(const WCHAR *path, int width, int height, int stride, const void *bits)
 {
     HANDLE file;
-    BITMAPFILEHEADER fileHeader;
-    BITMAPINFOHEADER infoHeader;
+    BitmapFileHeaderBlock header;
     DWORD written;
     DWORD pixelBytes;
     DWORD fileBytes;
-    BYTE header[sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)];
     BOOL ok;
 
     if (!bits || width <= 0 || height <= 0 || stride <= 0)
@@ -620,22 +712,18 @@ static BOOL SaveBmpBits(const WCHAR *path, int width, int height, int stride, co
     }
 
     pixelBytes = (DWORD)(stride * height);
-    fileBytes = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + pixelBytes;
-    ZeroMemory(&fileHeader, sizeof(fileHeader));
-    ZeroMemory(&infoHeader, sizeof(infoHeader));
-    fileHeader.bfType = 0x4D42;
-    fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-    fileHeader.bfSize = fileBytes;
-    infoHeader.biSize = sizeof(BITMAPINFOHEADER);
-    infoHeader.biWidth = width;
-    infoHeader.biHeight = -height;
-    infoHeader.biPlanes = 1;
-    infoHeader.biBitCount = 32;
-    infoHeader.biCompression = BI_RGB;
-    infoHeader.biSizeImage = pixelBytes;
-
-    CopyMemory(header, &fileHeader, sizeof(fileHeader));
-    CopyMemory(header + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
+    fileBytes = (DWORD)sizeof(header) + pixelBytes;
+    ZeroMemory(&header, sizeof(header));
+    header.file.bfType = 0x4D42;
+    header.file.bfOffBits = (DWORD)sizeof(header);
+    header.file.bfSize = fileBytes;
+    header.info.biSize = sizeof(BITMAPINFOHEADER);
+    header.info.biWidth = width;
+    header.info.biHeight = -height;
+    header.info.biPlanes = 1;
+    header.info.biBitCount = 32;
+    header.info.biCompression = BI_RGB;
+    header.info.biSizeImage = pixelBytes;
 
     file = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (file == INVALID_HANDLE_VALUE)
@@ -643,7 +731,7 @@ static BOOL SaveBmpBits(const WCHAR *path, int width, int height, int stride, co
         return FALSE;
     }
 
-    ok = WriteFile(file, header, sizeof(header), &written, 0) && written == sizeof(header);
+    ok = WriteFile(file, &header, sizeof(header), &written, 0) && written == sizeof(header);
     ok = ok && WriteFile(file, bits, pixelBytes, &written, 0) && written == pixelBytes;
     CloseHandle(file);
     return ok;
@@ -1073,7 +1161,16 @@ static void ReplaceCurrentImage(BitmapImage *image)
     FreeBitmapImage(&g_image);
     FreeStrokes();
     g_image = *image;
+    g_currentContent = CONTENT_IMAGE;
+    g_currentVideoPath[0] = 0;
+    g_currentVideoDuration = 0;
+    g_currentVideoFps = 0;
+    g_currentVideoFrames = 0;
+    g_currentVideoDropped = 0;
+    g_currentVideoHardware = FALSE;
+    g_currentVideoAudio = FALSE;
     ZeroMemory(image, sizeof(*image));
+    UpdateContentControls();
     InvalidateRect(g_main, 0, FALSE);
 }
 
@@ -1189,7 +1286,7 @@ static BOOL CreateFlattenedImage(BitmapImage *flat)
     HGDIOBJ oldSrc;
     HGDIOBJ oldDst;
     RECT imageRect;
-    if (!g_image.bitmap)
+    if (g_currentContent != CONTENT_IMAGE || !g_image.bitmap)
     {
         return FALSE;
     }
@@ -1224,6 +1321,10 @@ static BOOL TransformCurrentImage(int operation)
     int destinationHeight;
     int x;
     int y;
+    if (g_currentContent != CONTENT_IMAGE)
+    {
+        return FALSE;
+    }
     ZeroMemory(&flat, sizeof(flat));
     ZeroMemory(&transformed, sizeof(transformed));
     if (!CreateFlattenedImage(&flat))
@@ -1343,12 +1444,192 @@ static void SaveCurrentImage(void)
     }
 }
 
+static void ReplaceCurrentVideo(VIDEO_RECORD_RESULT *result)
+{
+    BitmapImage poster;
+    UINT y;
+    FreeBitmapImage(&g_image);
+    FreeStrokes();
+    ZeroMemory(&poster, sizeof(poster));
+    if (result->posterBits && result->posterStride && CreateBitmapImage(&poster, (int)result->width, (int)result->height))
+    {
+        for (y = 0; y < result->height; ++y)
+        {
+            CopyMemory((BYTE *)poster.bits + y * poster.stride, result->posterBits + y * result->posterStride, result->width * 4);
+        }
+        g_image = poster;
+    }
+    g_currentContent = CONTENT_VIDEO;
+    if (!lstrcpynW(g_currentVideoPath, result->path, MAX_PATH)) g_currentVideoPath[0] = 0;
+    g_currentVideoDuration = result->duration100ns;
+    g_currentVideoFps = result->fps;
+    g_currentVideoFrames = result->framesWritten;
+    g_currentVideoDropped = result->droppedFrames;
+    g_currentVideoHardware = result->usedHardwareEncoder;
+    g_currentVideoAudio = result->capturedSystemAudio;
+    UpdateContentControls();
+    InvalidateRect(g_main, 0, FALSE);
+}
+
+static BOOL OpenClipboardWithRetry(HWND owner)
+{
+    int attempt;
+    for (attempt = 0; attempt < 6; ++attempt)
+    {
+        if (OpenClipboard(owner)) return TRUE;
+        Sleep(5);
+    }
+    return FALSE;
+}
+
+static HGLOBAL CreateVideoDropHandle(const WCHAR *path)
+{
+    SIZE_T pathBytes;
+    SIZE_T totalBytes;
+    HGLOBAL memory;
+    VideoDropFiles *drop;
+    if (!path || !path[0]) return 0;
+    pathBytes = ((SIZE_T)lstrlenW(path) + 2) * sizeof(WCHAR);
+    totalBytes = sizeof(VideoDropFiles) + pathBytes;
+    memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    if (!memory) return 0;
+    drop = (VideoDropFiles *)GlobalLock(memory);
+    if (!drop)
+    {
+        GlobalFree(memory);
+        return 0;
+    }
+    drop->pFiles = sizeof(VideoDropFiles);
+    drop->wide = TRUE;
+    CopyMemory((BYTE *)drop + sizeof(VideoDropFiles), path, pathBytes - sizeof(WCHAR));
+    GlobalUnlock(memory);
+    return memory;
+}
+
+static BOOL ValidateVideoDropHandle(HGLOBAL memory, const WCHAR *expectedPath)
+{
+    SIZE_T size;
+    SIZE_T availableChars;
+    SIZE_T length;
+    VideoDropFiles *drop;
+    WCHAR *paths;
+    BOOL valid = FALSE;
+    if (!memory || !expectedPath) return FALSE;
+    size = GlobalSize(memory);
+    drop = (VideoDropFiles *)GlobalLock(memory);
+    if (!drop) return FALSE;
+    if (size < sizeof(VideoDropFiles) + 2 * sizeof(WCHAR) ||
+        drop->pFiles < sizeof(VideoDropFiles) || drop->pFiles >= size || !drop->wide)
+    {
+        goto Done;
+    }
+    paths = (WCHAR *)((BYTE *)drop + drop->pFiles);
+    availableChars = (size - drop->pFiles) / sizeof(WCHAR);
+    for (length = 0; length < availableChars && paths[length]; ++length) { }
+    if (length + 1 >= availableChars || paths[length + 1] != 0) goto Done;
+    if ((SIZE_T)lstrlenW(expectedPath) != length) goto Done;
+    valid = CompareStringOrdinal(paths, (int)length, expectedPath, (int)length, FALSE) == CSTR_EQUAL;
+Done:
+    GlobalUnlock(memory);
+    return valid;
+}
+
+static BOOL CopyCurrentVideoToClipboard(void)
+{
+    HGLOBAL dropMemory = 0;
+    HGLOBAL effectMemory = 0;
+    DWORD *effect;
+    UINT effectFormat;
+    BOOL dropOwned = TRUE;
+    BOOL effectOwned = TRUE;
+    BOOL ok = FALSE;
+    if (!g_currentVideoPath[0] || GetFileAttributesW(g_currentVideoPath) == INVALID_FILE_ATTRIBUTES)
+    {
+        return FALSE;
+    }
+    dropMemory = CreateVideoDropHandle(g_currentVideoPath);
+    effectMemory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    if (!dropMemory || !effectMemory) goto Cleanup;
+    effect = (DWORD *)GlobalLock(effectMemory);
+    if (!effect) goto Cleanup;
+    *effect = DROPEFFECT_COPY;
+    GlobalUnlock(effectMemory);
+    effectFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+    if (!effectFormat || !OpenClipboardWithRetry(g_main)) goto Cleanup;
+    if (!EmptyClipboard())
+    {
+        CloseClipboard();
+        goto Cleanup;
+    }
+    if (SetClipboardData(CF_HDROP, dropMemory)) dropOwned = FALSE;
+    if (SetClipboardData(effectFormat, effectMemory)) effectOwned = FALSE;
+    ok = !dropOwned;
+    CloseClipboard();
+Cleanup:
+    if (dropOwned && dropMemory) GlobalFree(dropMemory);
+    if (effectOwned && effectMemory) GlobalFree(effectMemory);
+    return ok;
+}
+
+static const WCHAR *PathFileName(const WCHAR *path)
+{
+    const WCHAR *name = path;
+    const WCHAR *cursor;
+    for (cursor = path; cursor && *cursor; ++cursor)
+    {
+        if (*cursor == L'\\' || *cursor == L'/') name = cursor + 1;
+    }
+    return name;
+}
+
+static void SaveCurrentVideo(void)
+{
+    OPENFILENAMEW ofn;
+    WCHAR path[MAX_PATH];
+    ZeroMemory(path, sizeof(path));
+    if (!lstrcpynW(path, PathFileName(g_currentVideoPath), MAX_PATH)) path[0] = 0;
+    if (!path[0]) lstrcpyW(path, L"recording.mp4");
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"MP4 video (*.mp4)\0*.mp4\0\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"mp4";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+    if (CopyFileW(g_currentVideoPath, path, FALSE)) SetStatusText(L"Video saved.");
+    else SetStatusText(L"Video save failed.");
+}
+
+static void CopyCurrent(void)
+{
+    if (g_currentContent == CONTENT_VIDEO)
+    {
+        SetStatusText(CopyCurrentVideoToClipboard() ? L"Copied MP4 file to clipboard." : L"MP4 copy failed.");
+        return;
+    }
+    CopyCurrentImage();
+}
+
+static void SaveCurrent(void)
+{
+    if (g_currentContent == CONTENT_VIDEO)
+    {
+        SaveCurrentVideo();
+        return;
+    }
+    SaveCurrentImage();
+}
+
 static BOOL CALLBACK MonitorEnumProc(HMONITOR monitor, HDC dc, LPRECT rect, LPARAM data)
 {
     MONITORINFO info;
     WCHAR label[128];
     int index;
     HWND combo = (HWND)data;
+    (void)dc;
+    (void)rect;
     if (g_monitorCount >= MAX_MONITORS)
     {
         return FALSE;
@@ -1405,12 +1686,36 @@ static CaptureMode GetSelectedMode(void)
 
 static int GetSelectedDelay(void)
 {
-    LRESULT index = SendMessageW(g_controls[IDC_DELAY - 1000], CB_GETCURSEL, 0, 0);
-    if (index == 1) return 1000;
-    if (index == 2) return 3000;
-    if (index == 3) return 5000;
-    if (index == 4) return 10000;
-    return 0;
+    WCHAR text[16];
+    int value = 0;
+    int i;
+    GetWindowTextW(g_controls[IDC_DELAY - 1000], text, ARRAYSIZE(text));
+    if (!text[0]) return 0;
+    for (i = 0; text[i]; ++i)
+    {
+        if (text[i] < L'0' || text[i] > L'9') return 0;
+        value = value * 10 + (text[i] - L'0');
+        if (value > 60) return 60000;
+    }
+    return value * 1000;
+}
+
+static void NormalizeDelayInput(void)
+{
+    WCHAR text[16];
+    int milliseconds = GetSelectedDelay();
+    wsprintfW(text, L"%d", milliseconds / 1000);
+    SetWindowTextW(g_controls[IDC_DELAY - 1000], text);
+}
+
+static UINT GetSelectedVideoFps(void)
+{
+    return SendMessageW(g_controls[IDC_FPS - 1000], CB_GETCURSEL, 0, 0) == 1 ? 60u : 30u;
+}
+
+static BOOL GetVideoCursorEnabled(void)
+{
+    return SendMessageW(g_controls[IDC_CURSOR - 1000], BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
 static COLORREF GetSelectedColor(void)
@@ -1950,12 +2255,12 @@ static void BeginBurstMarkerProgress(int frameCount, int intervalMilliseconds)
 
 static void UpdateBurstMarkerProgress(int completedFrames, BOOL force)
 {
-    DWORD now;
+    ULONGLONG now;
     if (!g_burstMarkerWindow || !g_burstMarkerState || g_burstMarkerState->frameCount <= 0)
     {
         return;
     }
-    now = GetTickCount();
+    now = GetTickCount64();
     if (!force &&
         g_burstMarkerState->lastProgressPaintTick &&
         now - g_burstMarkerState->lastProgressPaintTick < 250)
@@ -2016,6 +2321,272 @@ static HWND ShowBurstMarker(const CaptureTarget *target, BurstMarkerState *state
         UpdateWindow(hwnd);
     }
     return hwnd;
+}
+
+static void SetVideoControllerText(const WCHAR *text)
+{
+    if (!lstrcpynW(g_videoControllerState.text, text, ARRAYSIZE(g_videoControllerState.text)))
+    {
+        g_videoControllerState.text[0] = 0;
+    }
+    if (g_videoControllerWindow)
+    {
+        InvalidateRect(g_videoControllerWindow, 0, FALSE);
+        UpdateWindow(g_videoControllerWindow);
+    }
+}
+
+static void RequestVideoStopFromUi(void)
+{
+    KillTimer(g_main, VIDEO_COUNTDOWN_TIMER);
+    g_videoCountdownRemaining = 0;
+    if (g_videoControllerState.stopButton) EnableWindow(g_videoControllerState.stopButton, FALSE);
+    SetVideoControllerText(VideoRecorder_GetState() == VIDEO_STATE_RECORDING ? L"Finalizing..." : L"Canceling...");
+    VideoRecorder_RequestStop();
+}
+
+static LRESULT CALLBACK VideoBorderProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    PAINTSTRUCT ps;
+    HDC dc;
+    RECT client;
+    RECT marker;
+    HPEN pen;
+    HGDIOBJ oldPen;
+    HGDIOBJ oldBrush;
+    (void)wParam;
+    (void)lParam;
+    switch (message)
+    {
+    case WM_CREATE:
+        SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        return 0;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        dc = BeginPaint(hwnd, &ps);
+        GetClientRect(hwnd, &client);
+        FillRect(dc, &client, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        marker = g_videoBorderState.bounds;
+        InflateRect(&marker, 2, 2);
+        OffsetRect(&marker, -g_videoBorderState.virtualBounds.left, -g_videoBorderState.virtualBounds.top);
+        pen = CreatePen(PS_SOLID, 3, RGB(255, 64, 56));
+        oldPen = SelectObject(dc, pen);
+        oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, marker.left, marker.top, marker.right, marker.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+static LRESULT CALLBACK VideoControllerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    PAINTSTRUCT ps;
+    HDC dc;
+    RECT client;
+    RECT textRect;
+    HBRUSH background;
+    HBRUSH recordBrush;
+    HGDIOBJ oldBrush;
+    HGDIOBJ oldPen;
+    switch (message)
+    {
+    case WM_CREATE:
+        g_videoControllerState.hwnd = hwnd;
+        g_videoControllerState.stopButton = CreateWindowW(L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            176, 7, 64, 28, hwnd, (HMENU)IDC_VIDEO_STOP, g_instance, 0);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_VIDEO_STOP)
+        {
+            RequestVideoStopFromUi();
+            return 0;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE)
+        {
+            RequestVideoStopFromUi();
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        RequestVideoStopFromUi();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        dc = BeginPaint(hwnd, &ps);
+        GetClientRect(hwnd, &client);
+        background = CreateSolidBrush(RGB(30, 32, 36));
+        FillRect(dc, &client, background);
+        DeleteObject(background);
+        recordBrush = CreateSolidBrush(RGB(238, 56, 50));
+        oldBrush = SelectObject(dc, recordBrush);
+        oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, 11, 15, 21, 25);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(recordBrush);
+        textRect.left = 28;
+        textRect.top = 0;
+        textRect.right = 170;
+        textRect.bottom = client.bottom;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, g_videoControllerState.text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        EndPaint(hwnd, &ps);
+        return 0;
+    case WM_DESTROY:
+        if (g_videoControllerWindow == hwnd) g_videoControllerWindow = 0;
+        g_videoControllerState.hwnd = 0;
+        g_videoControllerState.stopButton = 0;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+static LRESULT CALLBACK VideoTestProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    VIDEO_RECORD_RESULT *result;
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    ULARGE_INTEGER size;
+    HGLOBAL dropMemory;
+    BOOL dropLayoutValid;
+    switch (message)
+    {
+    case WM_APP_VIDEO_READY:
+        g_videoSelfTestHardware = (lParam & VIDEO_READY_HARDWARE) != 0;
+        if (!VideoRecorder_Begin())
+        {
+            g_videoSelfTestResult = 3;
+            PostQuitMessage(0);
+        }
+        return 0;
+    case WM_APP_VIDEO_PROGRESS:
+        if ((ULONGLONG)wParam >= 2000)
+        {
+            VideoRecorder_RequestStop();
+        }
+        return 0;
+    case WM_APP_VIDEO_COMPLETE:
+        result = (VIDEO_RECORD_RESULT *)lParam;
+        g_videoSelfTestResult = 4;
+        dropMemory = result ? CreateVideoDropHandle(result->path) : 0;
+        dropLayoutValid = dropMemory && ValidateVideoDropHandle(dropMemory, result->path);
+        if (dropMemory) GlobalFree(dropMemory);
+        if (result && GetFileAttributesExW(result->path, GetFileExInfoStandard, &attributes))
+        {
+            size.LowPart = attributes.nFileSizeLow;
+            size.HighPart = attributes.nFileSizeHigh;
+            if (size.QuadPart > 1024 && result->framesWritten > 0 &&
+                result->duration100ns >= 10000000ULL && !(result->width & 1) && !(result->height & 1) &&
+                (!g_videoSelfTestRequireAudio || result->capturedSystemAudio) &&
+                (!g_videoSelfTestRequireAudio || !result->audioDeviceLost) &&
+                (!g_videoSelfTestExpectSoftware || !result->usedHardwareEncoder) &&
+                dropLayoutValid &&
+                VideoRecorder_VerifyOutput(result->path, g_videoSelfTestRequireAudio))
+            {
+                g_videoSelfTestResult = 0;
+            }
+            DeleteFileW(result->path);
+        }
+        VideoRecorder_FreeResult(result);
+        PostQuitMessage(0);
+        return 0;
+    case WM_APP_VIDEO_FAILED:
+        g_videoSelfTestResult = HIWORD(wParam) ? 1000 + HIWORD(wParam) : (lParam ? (int)lParam : 10 + LOWORD(wParam));
+        PostQuitMessage(0);
+        return 0;
+    case WM_TIMER:
+        if (GetTickCount64() - g_videoSelfTestStartedAt > 6000)
+        {
+            VideoRecorder_RequestStop();
+        }
+        if (GetTickCount64() - g_videoSelfTestStartedAt > 8000)
+        {
+            g_videoSelfTestResult = 2000 + (g_videoSelfTestHardware ? 500 : 0) + (int)VideoRecorder_GetDiagnosticStage();
+            PostQuitMessage(0);
+        }
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+static void HideVideoIndicators(void)
+{
+    if (g_videoControllerWindow) DestroyWindow(g_videoControllerWindow);
+    if (g_videoBorderWindow) DestroyWindow(g_videoBorderWindow);
+    g_videoControllerWindow = 0;
+    g_videoBorderWindow = 0;
+    ZeroMemory(&g_videoControllerState, sizeof(g_videoControllerState));
+    ZeroMemory(&g_videoBorderState, sizeof(g_videoBorderState));
+}
+
+static BOOL ShowVideoIndicators(RECT bounds)
+{
+    int controllerWidth = 248;
+    int controllerHeight = 42;
+    int x;
+    int y;
+    RECT virtualBounds;
+    HideVideoIndicators();
+    virtualBounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    virtualBounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    virtualBounds.right = virtualBounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    virtualBounds.bottom = virtualBounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    g_videoBorderState.virtualBounds = virtualBounds;
+    g_videoBorderState.bounds = bounds;
+    lstrcpyW(g_videoControllerState.text, L"Preparing...");
+    g_videoBorderWindow = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        VIDEO_BORDER_CLASS,
+        L"Recording Area",
+        WS_POPUP,
+        virtualBounds.left,
+        virtualBounds.top,
+        RectWidth(virtualBounds),
+        RectHeight(virtualBounds),
+        0, 0, g_instance, 0);
+    x = bounds.left;
+    y = bounds.top - controllerHeight - 8;
+    if (y < virtualBounds.top) y = bounds.top + 8;
+    if (x + controllerWidth > virtualBounds.right) x = virtualBounds.right - controllerWidth;
+    if (x < virtualBounds.left) x = virtualBounds.left;
+    if (y + controllerHeight > virtualBounds.bottom) y = virtualBounds.bottom - controllerHeight;
+    g_videoControllerWindow = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        VIDEO_CONTROLLER_CLASS,
+        L"Recording",
+        WS_POPUP | WS_BORDER,
+        x, y, controllerWidth, controllerHeight,
+        0, 0, g_instance, 0);
+    if (!g_videoBorderWindow || !g_videoControllerWindow)
+    {
+        HideVideoIndicators();
+        return FALSE;
+    }
+    ShowWindow(g_videoBorderWindow, SW_SHOWNOACTIVATE);
+    ShowWindow(g_videoControllerWindow, SW_SHOW);
+    SetWindowDisplayAffinity(g_videoBorderWindow, WDA_EXCLUDEFROMCAPTURE);
+    SetWindowDisplayAffinity(g_videoControllerWindow, WDA_EXCLUDEFROMCAPTURE);
+    UpdateWindow(g_videoBorderWindow);
+    UpdateWindow(g_videoControllerWindow);
+    SetForegroundWindow(g_videoControllerWindow);
+    return TRUE;
 }
 
 static BOOL ShowSelectionOverlay(CaptureMode mode, RECT *selected, POINT **points, int *pointCount)
@@ -2093,13 +2664,13 @@ static BOOL PrepareTarget(CaptureMode mode, CaptureTarget *target)
         return TRUE;
     }
     ShowWindow(g_main, SW_HIDE);
-    if (delay > 0) Sleep(delay);
     if (!ShowSelectionOverlay(mode, &target->bounds, &target->points, &target->pointCount))
     {
         ShowWindow(g_main, SW_SHOW);
         SetForegroundWindow(g_main);
         return FALSE;
     }
+    if (delay > 0) Sleep(delay);
     SleepAfterHide();
     return TRUE;
 }
@@ -2133,6 +2704,236 @@ static void RunSingleCapture(void)
     ShowWindow(g_main, SW_SHOW);
     SetForegroundWindow(g_main);
     FreeTarget(&target);
+}
+
+static BOOL RectContainedIn(RECT inner, RECT outer)
+{
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom;
+}
+
+static BOOL ValidateVideoTarget(RECT bounds)
+{
+    HMONITOR monitor;
+    MONITORINFO info;
+    if (RectWidth(bounds) < 2 || RectHeight(bounds) < 2)
+    {
+        SetStatusText(L"Select a recording area at least 2 x 2 pixels.");
+        return FALSE;
+    }
+    monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info) || !RectContainedIn(bounds, info.rcMonitor))
+    {
+        SetStatusText(L"Video area must stay inside one display.");
+        MessageBoxW(g_main, L"The recording area must stay completely inside one display.", L"Video capture", MB_OK | MB_ICONINFORMATION);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL PrepareVideoTarget(CaptureMode mode, CaptureTarget *target)
+{
+    int displayIndex;
+    ZeroMemory(target, sizeof(*target));
+    target->mode = mode;
+    if (mode == MODE_DISPLAY)
+    {
+        EnsureMonitorsLoaded();
+        displayIndex = (int)SendMessageW(g_controls[IDC_DISPLAY - 1000], CB_GETCURSEL, 0, 0);
+        if (displayIndex < 0 || displayIndex >= g_monitorCount) displayIndex = 0;
+        target->bounds = g_monitors[displayIndex].bounds;
+        ShowWindow(g_main, SW_HIDE);
+        return TRUE;
+    }
+    if (mode != MODE_RECTANGLE) return FALSE;
+    ShowWindow(g_main, SW_HIDE);
+    if (!ShowSelectionOverlay(MODE_RECTANGLE, &target->bounds, &target->points, &target->pointCount))
+    {
+        ShowWindow(g_main, SW_SHOW);
+        SetForegroundWindow(g_main);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void RestoreMainAfterVideo(void)
+{
+    KillTimer(g_main, VIDEO_COUNTDOWN_TIMER);
+    HideVideoIndicators();
+    ShowWindow(g_main, SW_SHOW);
+    SetForegroundWindow(g_main);
+    UpdateRecordControls();
+}
+
+static void FormatVideoElapsed(ULONGLONG milliseconds, WCHAR *text)
+{
+    ULONGLONG totalSeconds = milliseconds / 1000;
+    UINT seconds = (UINT)(totalSeconds % 60);
+    UINT minutes = (UINT)((totalSeconds / 60) % 60);
+    UINT hours = (UINT)(totalSeconds / 3600);
+    wsprintfW(text, L"REC %02u:%02u:%02u", hours, minutes, seconds);
+}
+
+static void BeginVideoNow(void)
+{
+    if (VideoRecorder_Begin())
+    {
+        SetVideoControllerText(L"REC 00:00:00");
+        SetStatusText(L"Recording video...");
+    }
+    else
+    {
+        RequestVideoStopFromUi();
+    }
+}
+
+static void StartVideoRecording(void)
+{
+    CaptureMode mode = GetSelectedMode();
+    CaptureTarget target;
+    VIDEO_RECORD_CONFIG config;
+    if (VideoRecorder_IsActive())
+    {
+        SetStatusText(L"A video recording is already active.");
+        return;
+    }
+    if (mode != MODE_RECTANGLE && mode != MODE_DISPLAY)
+    {
+        SetStatusText(L"Video recording supports Rectangle and Display modes.");
+        return;
+    }
+    NormalizeDelayInput();
+    if (!PrepareVideoTarget(mode, &target))
+    {
+        SetStatusText(L"Video recording canceled.");
+        return;
+    }
+    if (!ValidateVideoTarget(target.bounds))
+    {
+        ShowWindow(g_main, SW_SHOW);
+        SetForegroundWindow(g_main);
+        FreeTarget(&target);
+        return;
+    }
+    if (!ShowVideoIndicators(target.bounds))
+    {
+        ShowWindow(g_main, SW_SHOW);
+        SetForegroundWindow(g_main);
+        FreeTarget(&target);
+        SetStatusText(L"Recording controls could not be created.");
+        return;
+    }
+    ZeroMemory(&config, sizeof(config));
+    config.bounds = target.bounds;
+    config.requestedFps = GetSelectedVideoFps();
+    config.includeCursor = GetVideoCursorEnabled();
+    config.includeSystemAudio = TRUE;
+    FreeTarget(&target);
+    SetStatusText(L"Preparing H.264 recorder...");
+    if (!VideoRecorder_Prepare(g_main, &config))
+    {
+        RestoreMainAfterVideo();
+        SetStatusText(L"Video recorder is busy or unavailable.");
+    }
+    else
+    {
+        UpdateRecordControls();
+    }
+}
+
+static void HandleVideoReady(WPARAM wParam, LPARAM lParam)
+{
+    WCHAR text[64];
+    int choice;
+    BOOL hardware = (lParam & VIDEO_READY_HARDWARE) != 0;
+    BOOL audio = (lParam & VIDEO_READY_AUDIO) != 0;
+    (void)wParam;
+    if (!audio)
+    {
+        choice = MessageBoxW(
+            g_videoControllerWindow ? g_videoControllerWindow : g_main,
+            L"System audio is unavailable. Continue with silent video?",
+            L"Video capture",
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
+        if (choice != IDYES)
+        {
+            RequestVideoStopFromUi();
+            return;
+        }
+    }
+    if (!hardware)
+    {
+        SetStatusText(L"Using software H.264 fallback at 30 FPS.");
+    }
+    g_videoCountdownRemaining = (UINT)(GetSelectedDelay() / 1000);
+    if (!g_videoCountdownRemaining)
+    {
+        BeginVideoNow();
+        return;
+    }
+    wsprintfW(text, L"Starting in %u", g_videoCountdownRemaining);
+    SetVideoControllerText(text);
+    SetTimer(g_main, VIDEO_COUNTDOWN_TIMER, 1000, 0);
+}
+
+static void HandleVideoCountdown(void)
+{
+    WCHAR text[64];
+    if (!g_videoCountdownRemaining) return;
+    --g_videoCountdownRemaining;
+    if (!g_videoCountdownRemaining)
+    {
+        KillTimer(g_main, VIDEO_COUNTDOWN_TIMER);
+        BeginVideoNow();
+        return;
+    }
+    wsprintfW(text, L"Starting in %u", g_videoCountdownRemaining);
+    SetVideoControllerText(text);
+}
+
+static void HandleVideoProgress(WPARAM wParam, LPARAM lParam)
+{
+    WCHAR text[64];
+    FormatVideoElapsed((ULONGLONG)wParam, text);
+    SetVideoControllerText(text);
+    g_currentVideoDropped = (UINT)lParam;
+}
+
+static void HandleVideoComplete(VIDEO_RECORD_RESULT *result)
+{
+    WCHAR status[160];
+    if (!result)
+    {
+        RestoreMainAfterVideo();
+        SetStatusText(L"Video recording returned no result.");
+        return;
+    }
+    RestoreMainAfterVideo();
+    ReplaceCurrentVideo(result);
+    wsprintfW(status, L"MP4 ready: %u FPS, %u frames, %u dropped%s%s.",
+        result->fps,
+        result->framesWritten,
+        result->droppedFrames,
+        result->usedHardwareEncoder ? L", hardware H.264" : L", software H.264",
+        result->capturedSystemAudio ? L", system audio" : L", silent");
+    SetStatusText(status);
+    if (result->audioDeviceLost)
+    {
+        MessageBoxW(g_main, L"The audio device was lost during recording. The remaining video was completed with silence.", L"Video capture", MB_OK | MB_ICONWARNING);
+    }
+    VideoRecorder_FreeResult(result);
+}
+
+static void HandleVideoFailure(VIDEO_RECORD_ERROR error)
+{
+    const WCHAR *text = VideoRecorder_GetErrorText(error);
+    RestoreMainAfterVideo();
+    SetStatusText(text);
+    if (error != VIDEO_ERROR_CANCELED)
+    {
+        MessageBoxW(g_main, text, L"Video capture", MB_OK | MB_ICONERROR);
+    }
 }
 
 static void EnsureDirectory(const WCHAR *path)
@@ -3524,7 +4325,12 @@ static void LayoutMain(HWND hwnd)
     LayoutControlWrapped(g_controls[IDC_NEW - 1000], &x, &y, 92, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_MODE - 1000], &x, &y, 112, 220, client.right);
     LayoutControlWrapped(g_controls[IDC_DISPLAY - 1000], &x, &y, 154, 220, client.right);
-    LayoutControlWrapped(g_controls[IDC_DELAY - 1000], &x, &y, 82, 220, client.right);
+    LayoutControlWrapped(g_controls[IDC_DELAY_LABEL - 1000], &x, &y, 44, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_DELAY - 1000], &x, &y, 42, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_FPS_LABEL - 1000], &x, &y, 30, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_FPS - 1000], &x, &y, 70, 220, client.right);
+    LayoutControlWrapped(g_controls[IDC_CURSOR - 1000], &x, &y, 70, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_RECORD - 1000], &x, &y, 40, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_BURST - 1000], &x, &y, 64, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_VIEW_BURST - 1000], &x, &y, 82, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_COPY - 1000], &x, &y, 62, 28, client.right);
@@ -3562,6 +4368,46 @@ static HWND CreateControl(HWND parent, const WCHAR *className, const WCHAR *text
     return control;
 }
 
+static void UpdateRecordControls(void)
+{
+    CaptureMode mode = GetSelectedMode();
+    BOOL supported = mode == MODE_RECTANGLE || mode == MODE_DISPLAY;
+    BOOL active = VideoRecorder_IsActive();
+    if (g_controls[IDC_RECORD - 1000]) EnableWindow(g_controls[IDC_RECORD - 1000], supported && !active);
+    if (g_controls[IDC_FPS - 1000]) EnableWindow(g_controls[IDC_FPS - 1000], supported && !active);
+    if (g_controls[IDC_CURSOR - 1000]) EnableWindow(g_controls[IDC_CURSOR - 1000], supported && !active);
+}
+
+static void UpdateContentControls(void)
+{
+    BOOL image = g_currentContent == CONTENT_IMAGE;
+    BOOL content = g_currentContent != CONTENT_NONE;
+    int imageIds[] = {
+        IDC_CLIPBOARD_FORMAT,
+        IDC_ROTATE_LEFT,
+        IDC_ROTATE_RIGHT,
+        IDC_FLIP_H,
+        IDC_FLIP_V,
+        IDC_MARKER,
+        IDC_COLOR,
+        IDC_WIDTH_LABEL,
+        IDC_WIDTH,
+        IDC_CLEAR
+    };
+    int i;
+    if (g_controls[IDC_COPY - 1000]) EnableWindow(g_controls[IDC_COPY - 1000], content);
+    if (g_controls[IDC_SAVE - 1000]) EnableWindow(g_controls[IDC_SAVE - 1000], content);
+    for (i = 0; i < (int)ARRAYSIZE(imageIds); ++i)
+    {
+        if (g_controls[imageIds[i] - 1000]) EnableWindow(g_controls[imageIds[i] - 1000], image);
+    }
+    if (!image && g_controls[IDC_MARKER - 1000])
+    {
+        SendMessageW(g_controls[IDC_MARKER - 1000], BM_SETCHECK, BST_UNCHECKED, 0);
+        g_markerEnabled = FALSE;
+    }
+}
+
 static void CreateMainControls(HWND hwnd)
 {
     HWND combo;
@@ -3575,13 +4421,18 @@ static void CreateMainControls(HWND hwnd)
     combo = CreateControl(hwnd, L"COMBOBOX", 0, CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DISPLAY);
     AddComboItem(combo, L"Load on use");
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
-    combo = CreateControl(hwnd, L"COMBOBOX", 0, CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DELAY);
-    AddComboItem(combo, L"No delay");
-    AddComboItem(combo, L"1 sec");
-    AddComboItem(combo, L"3 sec");
-    AddComboItem(combo, L"5 sec");
-    AddComboItem(combo, L"10 sec");
+    CreateControl(hwnd, L"STATIC", L"Delay", SS_LEFT | SS_CENTERIMAGE, IDC_DELAY_LABEL);
+    CreateControl(hwnd, L"EDIT", L"0", WS_BORDER | ES_NUMBER | ES_CENTER, IDC_DELAY);
+    CreateControl(hwnd, L"STATIC", L"FPS", SS_LEFT | SS_CENTERIMAGE, IDC_FPS_LABEL);
+    combo = CreateControl(hwnd, L"COMBOBOX", 0, CBS_DROPDOWNLIST | WS_VSCROLL, IDC_FPS);
+    AddComboItem(combo, L"30 fps");
+    AddComboItem(combo, L"60 fps");
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    CreateControl(hwnd, L"BUTTON", L"Cursor", BS_AUTOCHECKBOX | BS_PUSHLIKE, IDC_CURSOR);
+    SendMessageW(g_controls[IDC_CURSOR - 1000], BM_SETCHECK, BST_CHECKED, 0);
+    CreateControl(hwnd, L"BUTTON", L"Record", BS_PUSHBUTTON | BS_ICON, IDC_RECORD);
+    SendMessageW(g_controls[IDC_RECORD - 1000], BM_SETIMAGE, IMAGE_ICON,
+        (LPARAM)LoadImageW(g_instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_SHARED));
     CreateControl(hwnd, L"BUTTON", L"Burst", BS_PUSHBUTTON, IDC_BURST);
     CreateControl(hwnd, L"BUTTON", L"View", BS_PUSHBUTTON, IDC_VIEW_BURST);
     CreateControl(hwnd, L"BUTTON", L"Copy", BS_PUSHBUTTON, IDC_COPY);
@@ -3611,6 +4462,8 @@ static void CreateMainControls(HWND hwnd)
     CreateControl(hwnd, L"BUTTON", L"Layered", BS_AUTOCHECKBOX | BS_PUSHLIKE, IDC_CAPTUREBLT);
     CreateControl(hwnd, L"BUTTON", L"Clear", BS_PUSHBUTTON, IDC_CLEAR);
     CreateControl(hwnd, L"STATIC", L"Ready.", SS_LEFT, IDC_STATUS);
+    UpdateContentControls();
+    UpdateRecordControls();
 }
 
 static void PaintMain(HWND hwnd)
@@ -3621,6 +4474,10 @@ static void PaintMain(HWND hwnd)
     RECT preview;
     HDC imageDc;
     HGDIOBJ oldImageBitmap;
+    RECT infoRect;
+    HBRUSH infoBrush;
+    WCHAR videoInfo[160];
+    ULONGLONG totalSeconds;
     dc = BeginPaint(hwnd, &ps);
     GetClientRect(hwnd, &client);
     if (RectWidth(client) <= 0 || RectHeight(client) <= 0)
@@ -3650,13 +4507,45 @@ static void PaintMain(HWND hwnd)
             SelectObject(imageDc, oldImageBitmap);
             DeleteDC(imageDc);
         }
-        DrawStrokes(g_mainPaintDc, preview, g_image.width, g_image.height);
+        if (g_currentContent == CONTENT_IMAGE)
+        {
+            DrawStrokes(g_mainPaintDc, preview, g_image.width, g_image.height);
+        }
+        else if (g_currentContent == CONTENT_VIDEO)
+        {
+            totalSeconds = g_currentVideoDuration / 10000000ULL;
+            wsprintfW(videoInfo, L"MP4  %02u:%02u:%02u  %u FPS  %u frames  %u dropped  %s%s",
+                (UINT)(totalSeconds / 3600),
+                (UINT)((totalSeconds / 60) % 60),
+                (UINT)(totalSeconds % 60),
+                g_currentVideoFps,
+                g_currentVideoFrames,
+                g_currentVideoDropped,
+                g_currentVideoHardware ? L"HW" : L"SW",
+                g_currentVideoAudio ? L" + audio" : L" + silent");
+            infoRect = preview;
+            infoRect.top = infoRect.bottom - 30;
+            infoBrush = CreateSolidBrush(RGB(28, 30, 34));
+            FillRect(g_mainPaintDc, &infoRect, infoBrush);
+            DeleteObject(infoBrush);
+            InflateRect(&infoRect, -8, 0);
+            SetBkMode(g_mainPaintDc, TRANSPARENT);
+            SetTextColor(g_mainPaintDc, RGB(255, 255, 255));
+            DrawTextW(g_mainPaintDc, videoInfo, -1, &infoRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
     else
     {
         SetBkMode(g_mainPaintDc, TRANSPARENT);
         SetTextColor(g_mainPaintDc, RGB(110, 116, 126));
-        DrawTextW(g_mainPaintDc, L"New Capture", 11, &preview, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (g_currentContent == CONTENT_VIDEO)
+        {
+            DrawTextW(g_mainPaintDc, L"MP4 recording ready", -1, &preview, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        else
+        {
+            DrawTextW(g_mainPaintDc, L"New Capture", 11, &preview, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     BitBlt(dc, 0, 0, RectWidth(client), RectHeight(client), g_mainPaintDc, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
@@ -3688,6 +4577,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             RunBurstCapture();
             return 0;
         }
+        if (LOWORD(wParam) == IDC_RECORD)
+        {
+            StartVideoRecording();
+            return 0;
+        }
         if (LOWORD(wParam) == IDC_VIEW_BURST)
         {
             OpenLatestBurstViewer();
@@ -3695,7 +4589,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
         if (LOWORD(wParam) == IDC_COPY)
         {
-            CopyCurrentImage();
+            CopyCurrent();
             return 0;
         }
         if (LOWORD(wParam) == IDC_CLIPBOARD_FORMAT)
@@ -3707,7 +4601,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
         if (LOWORD(wParam) == IDC_SAVE)
         {
-            SaveCurrentImage();
+            SaveCurrent();
             return 0;
         }
         if (LOWORD(wParam) == IDC_ROTATE_LEFT)
@@ -3732,6 +4626,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         }
         if (LOWORD(wParam) == IDC_MARKER)
         {
+            if (g_currentContent != CONTENT_IMAGE) return 0;
             g_markerEnabled = SendMessageW(g_controls[IDC_MARKER - 1000], BM_GETCHECK, 0, 0) == BST_CHECKED;
             SetStatusText(g_markerEnabled ? L"Marker enabled." : L"Marker disabled.");
             return 0;
@@ -3751,6 +4646,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             EnsureMonitorsLoaded();
             return 0;
         }
+        if (LOWORD(wParam) == IDC_MODE && HIWORD(wParam) == CBN_SELCHANGE)
+        {
+            UpdateRecordControls();
+            if (GetSelectedMode() != MODE_RECTANGLE && GetSelectedMode() != MODE_DISPLAY)
+            {
+                SetStatusText(L"Video recording supports Rectangle and Display modes.");
+            }
+            return 0;
+        }
+        if (LOWORD(wParam) == IDC_DELAY && HIWORD(wParam) == EN_KILLFOCUS)
+        {
+            NormalizeDelayInput();
+            return 0;
+        }
         if (LOWORD(wParam) == IDC_CLEAR)
         {
             FreeStrokes();
@@ -3765,8 +4674,27 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             return 0;
         }
         break;
+    case WM_TIMER:
+        if (wParam == VIDEO_COUNTDOWN_TIMER)
+        {
+            HandleVideoCountdown();
+            return 0;
+        }
+        break;
+    case WM_APP_VIDEO_READY:
+        HandleVideoReady(wParam, lParam);
+        return 0;
+    case WM_APP_VIDEO_PROGRESS:
+        HandleVideoProgress(wParam, lParam);
+        return 0;
+    case WM_APP_VIDEO_COMPLETE:
+        HandleVideoComplete((VIDEO_RECORD_RESULT *)lParam);
+        return 0;
+    case WM_APP_VIDEO_FAILED:
+        HandleVideoFailure((VIDEO_RECORD_ERROR)LOWORD(wParam));
+        return 0;
     case WM_LBUTTONDOWN:
-        if (g_markerEnabled && g_image.bitmap && ClientToImagePoint(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), &imagePoint))
+        if (g_currentContent == CONTENT_IMAGE && g_markerEnabled && g_image.bitmap && ClientToImagePoint(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), &imagePoint))
         {
             stroke = (Stroke *)AllocZero(sizeof(Stroke));
             if (stroke)
@@ -3806,7 +4734,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
     case WM_KEYDOWN:
         if (wParam == 'C' && (GetKeyState(VK_CONTROL) & 0x8000))
         {
-            CopyCurrentImage();
+            CopyCurrent();
             return 0;
         }
         if (wParam == 'N' && (GetKeyState(VK_CONTROL) & 0x8000))
@@ -3821,6 +4749,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         PaintMain(hwnd);
         return 0;
     case WM_DESTROY:
+        VideoRecorder_Shutdown();
+        HideVideoIndicators();
         FreeBitmapImage(&g_image);
         FreeStrokes();
         ReleaseDxgiDeviceCache();
@@ -3890,6 +4820,28 @@ static void RegisterWindowClasses(void)
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = BURST_MARKER_CLASS;
     wc.lpfnWndProc = BurstMarkerProc;
+    RegisterClassW(&wc);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.hInstance = g_instance;
+    wc.hCursor = LoadCursorW(0, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = VIDEO_BORDER_CLASS;
+    wc.lpfnWndProc = VideoBorderProc;
+    RegisterClassW(&wc);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.hInstance = g_instance;
+    wc.hCursor = LoadCursorW(0, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = VIDEO_CONTROLLER_CLASS;
+    wc.lpfnWndProc = VideoControllerProc;
+    RegisterClassW(&wc);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.hInstance = g_instance;
+    wc.lpszClassName = VIDEO_TEST_CLASS;
+    wc.lpfnWndProc = VideoTestProc;
     RegisterClassW(&wc);
 }
 
@@ -3987,12 +4939,73 @@ static int RunDxgiSelfTest(void)
     return firstSaved >= 1 && secondSaved >= 1 && g_lastBurstUsedDxgi ? 0 : 2;
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previousInstance, PWSTR commandLine, int showCommand)
+static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware)
+{
+    POINT point;
+    HMONITOR monitor;
+    MONITORINFO info;
+    VIDEO_RECORD_CONFIG config;
+    HWND window;
+    MSG message;
+    point.x = 0;
+    point.y = 0;
+    monitor = MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY);
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return 1;
+    ZeroMemory(&config, sizeof(config));
+    config.bounds.left = info.rcMonitor.left;
+    config.bounds.top = info.rcMonitor.top;
+    config.bounds.right = config.bounds.left + 320;
+    config.bounds.bottom = config.bounds.top + 240;
+    if (config.bounds.right > info.rcMonitor.right) config.bounds.right = info.rcMonitor.right & ~1;
+    if (config.bounds.bottom > info.rcMonitor.bottom) config.bounds.bottom = info.rcMonitor.bottom & ~1;
+    config.requestedFps = 30;
+    config.includeCursor = forceSoftware;
+    config.includeSystemAudio = includeAudio;
+    config.forceSoftwareEncoder = forceSoftware;
+    window = CreateWindowExW(0, VIDEO_TEST_CLASS, L"Video Self Test", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, g_instance, 0);
+    if (!window) return 2;
+    g_videoSelfTestResult = 2;
+    g_videoSelfTestRequireAudio = includeAudio;
+    g_videoSelfTestExpectSoftware = forceSoftware;
+    g_videoSelfTestStartedAt = GetTickCount64();
+    SetTimer(window, 1, 100, 0);
+    if (!VideoRecorder_Prepare(window, &config))
+    {
+        DestroyWindow(window);
+        VideoRecorder_Shutdown();
+        return 3;
+    }
+    while (GetMessageW(&message, 0, 0, 0))
+    {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    VideoRecorder_Shutdown();
+    if (IsWindow(window)) DestroyWindow(window);
+    return g_videoSelfTestResult;
+}
+
+int WINAPI wWinMain(
+    _In_ HINSTANCE instance,
+    _In_opt_ HINSTANCE previousInstance,
+    _In_ PWSTR commandLine,
+    _In_ int showCommand)
 {
     HWND hwnd;
     MSG msg;
+    (void)previousInstance;
+    (void)commandLine;
     g_instance = instance;
     SetProcessDPIAware();
+    if (ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video"))
+    {
+        RegisterWindowClasses();
+        return RunVideoSelfTest(
+            ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video-audio"),
+            ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video-software"));
+    }
     if (ContainsTextInsensitive(GetCommandLineW(), L"--self-test"))
     {
         if (ContainsTextInsensitive(GetCommandLineW(), L"--self-test-dxgi"))
