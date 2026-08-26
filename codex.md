@@ -53,7 +53,7 @@ Exit code `0` means pass. The DXGI test runs Display Burst twice. Video tests cr
 
 - `/NODEFAULTLIB` + custom `wWinMainCRTStartup` entry. **No CRT headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). Hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by intrinsic lowering — do not delete.
 - DLL loading must use `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
-- Native disk output stays BMP. Clipboard PNG uses Windows Imaging Component loaded dynamically only on Copy; do not add startup-time codec imports or bundled codecs.
+- Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add startup-time codec imports or bundled codecs.
 - Binary size baseline is about 95 KB and must stay below 192 KiB. Verify after touching `build-native.ps1` flags. Current flags: `/O1 /Os /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
 
 ### Live video recorder
@@ -95,7 +95,7 @@ Exit code `0` means pass. The DXGI test runs Display Burst twice. Video tests cr
 ### Managed builds (`src/`)
 
 - `FastCaptureScope` deliberately does **not** set `GCLatencyMode.LowLatency` — it caused LOH pressure on long bursts. Use `GC.TryStartNoGCRegion` with explicit sizing if a no-GC region is required.
-- Managed builds save PNG; native saves BMP. Clipboard copy defaults to PNG in both builds, with DIB fallback.
+- Managed builds save PNG. Native single-image Copy/Save defaults to PNG and follows its PNG/BMP toggle; native Burst frames remain BMP. Clipboard copy includes a DIB fallback.
 - PNG clipboard mode publishes registered `PNG` data first plus bitmap/DIB fallback; BMP mode publishes bitmap/DIB only — see `ClipboardUtil.cs`.
 
 ## Editing patterns

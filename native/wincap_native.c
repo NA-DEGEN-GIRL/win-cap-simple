@@ -747,7 +747,7 @@ static BOOL SaveBmpImage(const WCHAR *path, const BitmapImage *image)
     return SaveBmpBits(path, image->width, image->height, image->stride, image->bits);
 }
 
-static HGLOBAL CreateClipboardPng(const BitmapImage *image)
+static HGLOBAL CreatePngData(const BitmapImage *image, DWORD *sizeOut)
 {
     HMODULE ole32;
     CoInitializeExProc coInitializeEx;
@@ -762,11 +762,16 @@ static HGLOBAL CreateClipboardPng(const BitmapImage *image)
     IStream *stream = 0;
     HGLOBAL memory = 0;
     GUID pixelFormat = g_wicPixelFormat32bppBgr;
+    STATSTG streamInfo;
     HRESULT result;
     BOOL shouldUninitialize = FALSE;
     BOOL ok = FALSE;
     UINT pixelBytes;
 
+    if (sizeOut)
+    {
+        *sizeOut = 0;
+    }
     if (!image || !image->bits || image->width <= 0 || image->height <= 0 || image->stride <= 0 ||
         (SIZE_T)image->stride * (SIZE_T)image->height > 0xFFFFFFFFu)
     {
@@ -842,8 +847,18 @@ static HGLOBAL CreateClipboardPng(const BitmapImage *image)
     {
         result = IWICBitmapEncoder_Commit(encoder);
     }
-    if (SUCCEEDED(result) && SUCCEEDED(getHGlobalFromStream(stream, &memory)))
+    ZeroMemory(&streamInfo, sizeof(streamInfo));
+    if (SUCCEEDED(result))
     {
+        result = IStream_Stat(stream, &streamInfo, STATFLAG_NONAME);
+    }
+    if (SUCCEEDED(result) && streamInfo.cbSize.HighPart == 0 && streamInfo.cbSize.LowPart > 0 &&
+        SUCCEEDED(getHGlobalFromStream(stream, &memory)))
+    {
+        if (sizeOut)
+        {
+            *sizeOut = streamInfo.cbSize.LowPart;
+        }
         ok = TRUE;
     }
 
@@ -856,6 +871,45 @@ static HGLOBAL CreateClipboardPng(const BitmapImage *image)
     if (shouldUninitialize) coUninitialize();
     FreeLibrary(ole32);
     return ok ? memory : 0;
+}
+
+static BOOL SavePngImage(const WCHAR *path, const BitmapImage *image)
+{
+    HGLOBAL memory;
+    BYTE *bytes;
+    HANDLE file;
+    DWORD byteCount;
+    DWORD written;
+    BOOL ok;
+
+    memory = CreatePngData(image, &byteCount);
+    if (!memory)
+    {
+        return FALSE;
+    }
+    bytes = (BYTE *)GlobalLock(memory);
+    if (!bytes)
+    {
+        GlobalFree(memory);
+        return FALSE;
+    }
+
+    file = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        GlobalUnlock(memory);
+        GlobalFree(memory);
+        return FALSE;
+    }
+    ok = WriteFile(file, bytes, byteCount, &written, 0) && written == byteCount;
+    CloseHandle(file);
+    GlobalUnlock(memory);
+    GlobalFree(memory);
+    if (!ok)
+    {
+        DeleteFileW(path);
+    }
+    return ok;
 }
 
 static HGLOBAL CreateClipboardDib(const BitmapImage *image)
@@ -933,7 +987,7 @@ static int CopyBitmapImageToClipboard(HWND owner, BitmapImage *image)
     }
 
     dib = CreateClipboardDib(image);
-    png = g_clipboardPng ? CreateClipboardPng(image) : 0;
+    png = g_clipboardPng ? CreatePngData(image, 0) : 0;
     pngFormat = g_clipboardPng ? RegisterClipboardFormatW(L"PNG") : 0;
     if (!OpenClipboard(owner))
     {
@@ -1417,14 +1471,14 @@ static void SaveCurrentImage(void)
     WCHAR path[MAX_PATH];
     BitmapImage flat;
     ZeroMemory(path, sizeof(path));
-    lstrcpyW(path, L"capture.bmp");
+    lstrcpyW(path, g_clipboardPng ? L"capture.png" : L"capture.bmp");
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_main;
-    ofn.lpstrFilter = L"BMP image (*.bmp)\0*.bmp\0\0";
+    ofn.lpstrFilter = g_clipboardPng ? L"PNG image (*.png)\0*.png\0\0" : L"BMP image (*.bmp)\0*.bmp\0\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"bmp";
+    ofn.lpstrDefExt = g_clipboardPng ? L"png" : L"bmp";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn))
     {
@@ -1432,13 +1486,13 @@ static void SaveCurrentImage(void)
     }
     if (CreateFlattenedImage(&flat))
     {
-        if (SaveBmpImage(path, &flat))
+        if (g_clipboardPng ? SavePngImage(path, &flat) : SaveBmpImage(path, &flat))
         {
-            SetStatusText(L"Saved.");
+            SetStatusText(g_clipboardPng ? L"Saved PNG." : L"Saved BMP.");
         }
         else
         {
-            SetStatusText(L"Save failed.");
+            SetStatusText(g_clipboardPng ? L"PNG save failed." : L"BMP save failed.");
         }
         FreeBitmapImage(&flat);
     }
@@ -4334,7 +4388,7 @@ static void LayoutMain(HWND hwnd)
     LayoutControlWrapped(g_controls[IDC_BURST - 1000], &x, &y, 64, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_VIEW_BURST - 1000], &x, &y, 82, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_COPY - 1000], &x, &y, 62, 28, client.right);
-    LayoutControlWrapped(g_controls[IDC_CLIPBOARD_FORMAT - 1000], &x, &y, 76, 28, client.right);
+    LayoutControlWrapped(g_controls[IDC_CLIPBOARD_FORMAT - 1000], &x, &y, 90, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_SAVE - 1000], &x, &y, 62, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_ROTATE_LEFT - 1000], &x, &y, 58, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_ROTATE_RIGHT - 1000], &x, &y, 58, 28, client.right);
@@ -4436,7 +4490,7 @@ static void CreateMainControls(HWND hwnd)
     CreateControl(hwnd, L"BUTTON", L"Burst", BS_PUSHBUTTON, IDC_BURST);
     CreateControl(hwnd, L"BUTTON", L"View", BS_PUSHBUTTON, IDC_VIEW_BURST);
     CreateControl(hwnd, L"BUTTON", L"Copy", BS_PUSHBUTTON, IDC_COPY);
-    CreateControl(hwnd, L"BUTTON", L"Clip: PNG", BS_AUTOCHECKBOX | BS_PUSHLIKE, IDC_CLIPBOARD_FORMAT);
+    CreateControl(hwnd, L"BUTTON", L"Format: PNG", BS_AUTOCHECKBOX | BS_PUSHLIKE, IDC_CLIPBOARD_FORMAT);
     SendMessageW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], BM_SETCHECK, BST_CHECKED, 0);
     CreateControl(hwnd, L"BUTTON", L"Save", BS_PUSHBUTTON, IDC_SAVE);
     CreateControl(hwnd, L"BUTTON", L"Rot L", BS_PUSHBUTTON, IDC_ROTATE_LEFT);
@@ -4595,8 +4649,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         if (LOWORD(wParam) == IDC_CLIPBOARD_FORMAT)
         {
             g_clipboardPng = SendMessageW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], BM_GETCHECK, 0, 0) == BST_CHECKED;
-            SetWindowTextW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], g_clipboardPng ? L"Clip: PNG" : L"Clip: BMP");
-            SetStatusText(g_clipboardPng ? L"Clipboard format: PNG." : L"Clipboard format: BMP.");
+            SetWindowTextW(g_controls[IDC_CLIPBOARD_FORMAT - 1000], g_clipboardPng ? L"Format: PNG" : L"Format: BMP");
+            SetStatusText(g_clipboardPng ? L"Image copy/save format: PNG." : L"Image copy/save format: BMP.");
             return 0;
         }
         if (LOWORD(wParam) == IDC_SAVE)
@@ -4855,6 +4909,10 @@ static int RunSelfTest(void)
     BitmapImage loaded;
     HGLOBAL png;
     BYTE *pngBytes;
+    BYTE pngSignature[8];
+    HANDLE pngFile;
+    DWORD pngSize;
+    DWORD bytesRead;
     int saved;
     BOOL ok;
     bounds.left = 0;
@@ -4871,15 +4929,37 @@ static int RunSelfTest(void)
     ok = ok && SaveBmpImage(path, &image);
     ok = ok && LoadBmpImage(path, &loaded);
     ok = ok && loaded.width == 8 && loaded.height == 8;
-    png = CreateClipboardPng(&image);
+    png = CreatePngData(&image, &pngSize);
     pngBytes = png ? (BYTE *)GlobalLock(png) : 0;
-    ok = ok && pngBytes && GlobalSize(png) >= 8 &&
+    ok = ok && pngBytes && pngSize >= 8 && GlobalSize(png) >= pngSize &&
         pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47 &&
         pngBytes[4] == 0x0D && pngBytes[5] == 0x0A && pngBytes[6] == 0x1A && pngBytes[7] == 0x0A;
     if (pngBytes) GlobalUnlock(png);
     if (png) GlobalFree(png);
+    lstrcpyW(path, folder);
+    lstrcatW(path, L"wincap_native_selftest.png");
+    ok = ok && SavePngImage(path, &image);
+    pngFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    bytesRead = 0;
+    ZeroMemory(pngSignature, sizeof(pngSignature));
+    if (pngFile != INVALID_HANDLE_VALUE)
+    {
+        ok = ok && ReadFile(pngFile, pngSignature, sizeof(pngSignature), &bytesRead, 0) &&
+            bytesRead == sizeof(pngSignature);
+        CloseHandle(pngFile);
+    }
+    else
+    {
+        ok = FALSE;
+    }
+    ok = ok &&
+        pngSignature[0] == 0x89 && pngSignature[1] == 0x50 && pngSignature[2] == 0x4E && pngSignature[3] == 0x47 &&
+        pngSignature[4] == 0x0D && pngSignature[5] == 0x0A && pngSignature[6] == 0x1A && pngSignature[7] == 0x0A;
+    DeleteFileW(path);
     FreeBitmapImage(&image);
     FreeBitmapImage(&loaded);
+    lstrcpyW(path, folder);
+    lstrcatW(path, L"wincap_native_selftest.bmp");
     DeleteFileW(path);
 
     lstrcpyW(path, folder);

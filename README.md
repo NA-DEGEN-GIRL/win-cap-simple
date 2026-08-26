@@ -54,7 +54,7 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms 빌드
 
 - 직사각형, 자유형, 창, 디스플레이 이미지 캡처
 - 이미지 회전, 가로/세로 대칭, 마커와 1/3/6/10/16/24px 굵기
-- PNG 기본 클립보드와 `Clip: PNG/BMP` 전환
+- PNG 기본 이미지 복사·저장과 `Format: PNG/BMP` 전환
 - Layered 토글을 통한 투명·오버레이 창 포함
 - 영역 표시와 경과 시간이 유지되는 Burst 캡처
 - Burst 결과를 FFmpeg로 MP4 또는 GIF로 변환
@@ -80,6 +80,7 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms 빌드
 ### 클립보드와 저장
 
 - 이미지에서 `Ctrl+C`는 선택한 PNG/BMP 형식과 호환용 DIB 데이터를 제공합니다.
+- 이미지의 Save는 현재 `Format: PNG/BMP` 설정에 맞는 확장자와 파일 형식을 사용합니다.
 - 동영상에서 `Ctrl+C`는 MP4 바이트가 아니라 Unicode `CF_HDROP` 파일 참조를 복사합니다.
 - Explorer와 파일 붙여넣기를 지원하는 메신저에서는 `Ctrl+V`로 실제 MP4 파일을 붙여 넣을 수 있습니다.
 - 동영상의 Save는 현재 임시 MP4를 선택한 위치로 복사합니다.
@@ -120,7 +121,7 @@ Burst 프레임:
 - 하드웨어 녹화 경로에서는 완료 후 마지막 프레임 미리보기를 만들 때만 전체 프레임을 CPU로 읽습니다. 소프트웨어 fallback은 재사용 staging texture에서 프레임을 읽습니다.
 - Burst는 1ms 타이머 해상도, MMCSS/우선순위 범위, 연속 RAM 프레임 블록과 픽셀 재복사 없는 BMP 저장 경로를 사용합니다.
 - Display Burst는 DXGI Output Duplication과 캐시된 D3D11 장치를 사용하고 실패 시 GDI로 전환합니다.
-- PNG 인코더와 Burst MP4/GIF용 FFmpeg는 사용자가 해당 동작을 요청할 때만 실행됩니다.
+- PNG 인코더는 PNG 복사·저장 시에만, Burst MP4/GIF용 FFmpeg는 변환 요청 시에만 실행됩니다.
 
 ### 제한사항
 
@@ -211,7 +212,7 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms build
 
 - Rectangle, freeform, window, and display image capture
 - Image rotation, horizontal/vertical flip, and marker widths of 1/3/6/10/16/24px
-- PNG-default clipboard with a `Clip: PNG/BMP` switch
+- PNG-default image copy/save with a `Format: PNG/BMP` switch
 - Layered toggle for transparent and overlay windows
 - Burst capture with a persistent area outline and elapsed progress
 - MP4 or GIF conversion of burst results through FFmpeg
@@ -237,6 +238,7 @@ System audio is captured with WASAPI loopback. If audio cannot be prepared, the 
 ### Clipboard and Save
 
 - On an image, `Ctrl+C` publishes the selected PNG/BMP representation plus a compatible DIB.
+- Image Save uses the file extension and encoding selected by the current `Format: PNG/BMP` setting.
 - On a video, `Ctrl+C` publishes a Unicode `CF_HDROP` file reference instead of copying all MP4 bytes.
 - Explorer and messaging apps that accept pasted files can paste the actual MP4 with `Ctrl+V`.
 - Save copies the current temporary MP4 to a chosen destination.
@@ -277,7 +279,7 @@ An active recording is written to `.partial.mp4` and atomically renamed after a 
 - On the hardware path, a full-frame CPU readback occurs only once for the final preview. The software fallback reads from a reusable staging texture.
 - Burst uses 1ms timer resolution, scoped MMCSS/priority changes, one contiguous RAM frame block, and a BMP path without an extra pixel copy.
 - Display Burst uses DXGI Output Duplication with a cached D3D11 device and falls back to GDI when required.
-- PNG encoding and FFmpeg-based Burst export run only after the related user action.
+- PNG encoding runs only for PNG copy/save actions, and FFmpeg runs only for a requested Burst export.
 
 ### Limitations
 
