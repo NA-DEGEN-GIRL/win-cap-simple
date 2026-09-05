@@ -119,6 +119,8 @@ void *__cdecl memcpy(
 
 #define IDC_VIDEO_STOP 5001
 #define VIDEO_COUNTDOWN_TIMER 6001
+#define VIDEO_STOP_TIMER 6002
+#define VIDEO_STOP_TIMEOUT_MS 8000
 
 #define MAX_MONITORS 16
 #define MAX_WINDOWS 256
@@ -380,11 +382,15 @@ static UINT g_currentVideoDropped;
 static BOOL g_currentVideoHardware;
 static BOOL g_currentVideoAudio;
 static UINT g_videoCountdownRemaining;
+static BOOL g_videoStopRequested;
+static ULONGLONG g_videoStopRequestedAt;
 static int g_videoSelfTestResult;
 static ULONGLONG g_videoSelfTestStartedAt;
 static BOOL g_videoSelfTestHardware;
 static BOOL g_videoSelfTestRequireAudio;
 static BOOL g_videoSelfTestExpectSoftware;
+static UINT g_videoSelfTestDurationMs;
+static ULONGLONG g_videoSelfTestStopAt;
 
 static TimeBeginPeriodProc g_timeBeginPeriod;
 static TimeEndPeriodProc g_timeEndPeriod;
@@ -393,6 +399,7 @@ static void UpdateContentControls(void);
 static void UpdateRecordControls(void);
 static void CopyCurrent(void);
 static void SaveCurrent(void);
+static void HandleVideoProgress(WPARAM wParam, LPARAM lParam);
 
 static int AbsInt(int value)
 {
@@ -2427,11 +2434,27 @@ static void SetVideoControllerText(const WCHAR *text)
 
 static void RequestVideoStopFromUi(void)
 {
+    if (g_videoStopRequested)
+    {
+        if (GetTickCount64() - g_videoStopRequestedAt >= VIDEO_STOP_TIMEOUT_MS &&
+            MessageBoxW(g_videoControllerWindow,
+                L"The recorder has not finished. Exit the app now? The unfinished recording may be lost.",
+                L"Video capture", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+        {
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        return;
+    }
+    g_videoStopRequested = TRUE;
+    g_videoStopRequestedAt = GetTickCount64();
     KillTimer(g_main, VIDEO_COUNTDOWN_TIMER);
     g_videoCountdownRemaining = 0;
     if (g_videoControllerState.stopButton) EnableWindow(g_videoControllerState.stopButton, FALSE);
     SetVideoControllerText(VideoRecorder_GetState() == VIDEO_STATE_RECORDING ? L"Finalizing..." : L"Canceling...");
     VideoRecorder_RequestStop();
+    if (g_videoBorderWindow) DestroyWindow(g_videoBorderWindow);
+    g_videoBorderWindow = 0;
+    if (g_videoControllerWindow) SetTimer(g_videoControllerWindow, VIDEO_STOP_TIMER, 250, 0);
 }
 
 static LRESULT CALLBACK VideoBorderProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -2512,6 +2535,17 @@ static LRESULT CALLBACK VideoControllerProc(HWND hwnd, UINT message, WPARAM wPar
     case WM_CLOSE:
         RequestVideoStopFromUi();
         return 0;
+    case WM_TIMER:
+        if (wParam == VIDEO_STOP_TIMER && g_videoStopRequested &&
+            GetTickCount64() - g_videoStopRequestedAt >= VIDEO_STOP_TIMEOUT_MS)
+        {
+            KillTimer(hwnd, VIDEO_STOP_TIMER);
+            SetVideoControllerText(L"Stop timed out");
+            SetWindowTextW(g_videoControllerState.stopButton, L"Exit");
+            EnableWindow(g_videoControllerState.stopButton, TRUE);
+            return 0;
+        }
+        break;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -2552,10 +2586,15 @@ static LRESULT CALLBACK VideoTestProc(HWND hwnd, UINT message, WPARAM wParam, LP
     ULARGE_INTEGER size;
     HGLOBAL dropMemory;
     BOOL dropLayoutValid;
+    ULONGLONG stopMs;
+    char metrics[256];
+    DWORD written;
+    WCHAR buttonText[16];
     switch (message)
     {
     case WM_APP_VIDEO_READY:
         g_videoSelfTestHardware = (lParam & VIDEO_READY_HARDWARE) != 0;
+        g_videoSelfTestStartedAt = GetTickCount64();
         if (!VideoRecorder_Begin())
         {
             g_videoSelfTestResult = 3;
@@ -2563,14 +2602,17 @@ static LRESULT CALLBACK VideoTestProc(HWND hwnd, UINT message, WPARAM wParam, LP
         }
         return 0;
     case WM_APP_VIDEO_PROGRESS:
-        if ((ULONGLONG)wParam >= 2000)
+        if ((ULONGLONG)wParam >= g_videoSelfTestDurationMs && !g_videoSelfTestStopAt)
         {
-            VideoRecorder_RequestStop();
+            g_videoSelfTestStopAt = GetTickCount64();
+            SendMessageW(g_videoControllerWindow, WM_COMMAND, IDC_VIDEO_STOP, 0);
         }
+        HandleVideoProgress(wParam, lParam);
         return 0;
     case WM_APP_VIDEO_COMPLETE:
         result = (VIDEO_RECORD_RESULT *)lParam;
         g_videoSelfTestResult = 4;
+        stopMs = g_videoSelfTestStopAt ? GetTickCount64() - g_videoSelfTestStopAt : 0;
         dropMemory = result ? CreateVideoDropHandle(result->path) : 0;
         dropLayoutValid = dropMemory && ValidateVideoDropHandle(dropMemory, result->path);
         if (dropMemory) GlobalFree(dropMemory);
@@ -2583,12 +2625,38 @@ static LRESULT CALLBACK VideoTestProc(HWND hwnd, UINT message, WPARAM wParam, LP
                 (!g_videoSelfTestRequireAudio || result->capturedSystemAudio) &&
                 (!g_videoSelfTestRequireAudio || !result->audioDeviceLost) &&
                 (!g_videoSelfTestExpectSoftware || !result->usedHardwareEncoder) &&
+                result->fps == (result->usedHardwareEncoder && g_videoSelfTestDurationMs == 8000 ? 60u : 30u) &&
+                g_videoStopRequested && stopMs < VIDEO_STOP_TIMEOUT_MS &&
+                !g_videoBorderWindow &&
+                lstrcmpW(g_videoControllerState.text, L"Finalizing...") == 0 &&
                 dropLayoutValid &&
-                VideoRecorder_VerifyOutput(result->path, g_videoSelfTestRequireAudio))
+                VideoRecorder_VerifyOutput(result, g_videoSelfTestRequireAudio))
             {
                 g_videoSelfTestResult = 0;
             }
             DeleteFileW(result->path);
+        }
+        if (g_videoSelfTestResult == 0)
+        {
+            g_videoStopRequestedAt = GetTickCount64() - VIDEO_STOP_TIMEOUT_MS;
+            SendMessageW(g_videoControllerWindow, WM_TIMER, VIDEO_STOP_TIMER, 0);
+            GetWindowTextW(g_videoControllerState.stopButton, buttonText, ARRAYSIZE(buttonText));
+            if (!IsWindowEnabled(g_videoControllerState.stopButton) || lstrcmpW(buttonText, L"Exit") != 0)
+                g_videoSelfTestResult = 5;
+        }
+        if (result)
+        {
+            wsprintfA(metrics, "video: fps=%u hardware=%u audio=%u frames=%u dropped=%u stop_ms=%u verified=%u\r\n",
+                result->fps, (UINT)result->usedHardwareEncoder, (UINT)result->capturedSystemAudio,
+                result->framesWritten, result->droppedFrames, (UINT)stopMs, (UINT)(g_videoSelfTestResult == 0));
+            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), metrics, (DWORD)lstrlenA(metrics), &written, 0);
+            if (g_videoSelfTestResult != 0)
+            {
+                wsprintfA(metrics, "video checks: stop_latched=%u border_removed=%u finalizing=%u duration_ms=%u\r\n",
+                    (UINT)g_videoStopRequested, (UINT)!g_videoBorderWindow,
+                    (UINT)(lstrcmpW(g_videoControllerState.text, L"Finalizing...") == 0), (UINT)(result->duration100ns / 10000));
+                WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), metrics, (DWORD)lstrlenA(metrics), &written, 0);
+            }
         }
         VideoRecorder_FreeResult(result);
         PostQuitMessage(0);
@@ -2598,11 +2666,12 @@ static LRESULT CALLBACK VideoTestProc(HWND hwnd, UINT message, WPARAM wParam, LP
         PostQuitMessage(0);
         return 0;
     case WM_TIMER:
-        if (GetTickCount64() - g_videoSelfTestStartedAt > 6000)
+        if (GetTickCount64() - g_videoSelfTestStartedAt > g_videoSelfTestDurationMs + 2000 && !g_videoSelfTestStopAt)
         {
-            VideoRecorder_RequestStop();
+            g_videoSelfTestStopAt = GetTickCount64();
+            SendMessageW(g_videoControllerWindow, WM_COMMAND, IDC_VIDEO_STOP, 0);
         }
-        if (GetTickCount64() - g_videoSelfTestStartedAt > 8000)
+        if (g_videoSelfTestStopAt && GetTickCount64() - g_videoSelfTestStopAt > 8000)
         {
             g_videoSelfTestResult = 2000 + (g_videoSelfTestHardware ? 500 : 0) + (int)VideoRecorder_GetDiagnosticStage();
             PostQuitMessage(0);
@@ -2633,6 +2702,8 @@ static BOOL ShowVideoIndicators(RECT bounds)
     int y;
     RECT virtualBounds;
     HideVideoIndicators();
+    g_videoStopRequested = FALSE;
+    g_videoStopRequestedAt = 0;
     virtualBounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     virtualBounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     virtualBounds.right = virtualBounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -2938,6 +3009,7 @@ static void HandleVideoReady(WPARAM wParam, LPARAM lParam)
     BOOL hardware = (lParam & VIDEO_READY_HARDWARE) != 0;
     BOOL audio = (lParam & VIDEO_READY_AUDIO) != 0;
     (void)wParam;
+    if (g_videoStopRequested) return;
     if (!audio)
     {
         choice = MessageBoxW(
@@ -2984,6 +3056,7 @@ static void HandleVideoCountdown(void)
 static void HandleVideoProgress(WPARAM wParam, LPARAM lParam)
 {
     WCHAR text[64];
+    if (g_videoStopRequested) return;
     FormatVideoElapsed((ULONGLONG)wParam, text);
     SetVideoControllerText(text);
     g_currentVideoDropped = (UINT)lParam;
@@ -4838,8 +4911,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         PaintMain(hwnd);
         return 0;
     case WM_DESTROY:
-        VideoRecorder_Shutdown();
         HideVideoIndicators();
+        VideoRecorder_Shutdown();
         FreeBitmapImage(&g_image);
         FreeStrokes();
         ReleaseDxgiDeviceCache();
@@ -5050,7 +5123,7 @@ static int RunDxgiSelfTest(void)
     return firstSaved >= 1 && secondSaved >= 1 && g_lastBurstUsedDxgi ? 0 : 2;
 }
 
-static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware)
+static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware, BOOL highFps)
 {
     POINT point;
     HMONITOR monitor;
@@ -5067,23 +5140,34 @@ static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware)
     ZeroMemory(&config, sizeof(config));
     config.bounds.left = info.rcMonitor.left;
     config.bounds.top = info.rcMonitor.top;
-    config.bounds.right = config.bounds.left + 320;
-    config.bounds.bottom = config.bounds.top + 240;
+    config.bounds.right = config.bounds.left + (highFps ? 1920 : 320);
+    config.bounds.bottom = config.bounds.top + (highFps ? 1080 : 240);
     if (config.bounds.right > info.rcMonitor.right) config.bounds.right = info.rcMonitor.right & ~1;
     if (config.bounds.bottom > info.rcMonitor.bottom) config.bounds.bottom = info.rcMonitor.bottom & ~1;
-    config.requestedFps = 30;
-    config.includeCursor = forceSoftware;
+    config.requestedFps = highFps ? 60 : 30;
+    config.includeCursor = forceSoftware || highFps;
     config.includeSystemAudio = includeAudio;
     config.forceSoftwareEncoder = forceSoftware;
     window = CreateWindowExW(0, VIDEO_TEST_CLASS, L"Video Self Test", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, g_instance, 0);
     if (!window) return 2;
+    g_main = window;
+    g_videoStopRequested = FALSE;
+    g_videoControllerWindow = CreateWindowExW(0, VIDEO_CONTROLLER_CLASS, L"Video Test Controls", 0,
+        0, 0, 0, 0, HWND_MESSAGE, 0, g_instance, 0);
+    if (!g_videoControllerWindow) { DestroyWindow(window); return 2; }
+    g_videoBorderWindow = CreateWindowExW(0, VIDEO_BORDER_CLASS, L"Video Test Border", 0,
+        0, 0, 0, 0, HWND_MESSAGE, 0, g_instance, 0);
+    if (!g_videoBorderWindow) { HideVideoIndicators(); DestroyWindow(window); return 2; }
     g_videoSelfTestResult = 2;
     g_videoSelfTestRequireAudio = includeAudio;
     g_videoSelfTestExpectSoftware = forceSoftware;
+    g_videoSelfTestDurationMs = highFps ? 8000 : 2000;
+    g_videoSelfTestStopAt = 0;
     g_videoSelfTestStartedAt = GetTickCount64();
     SetTimer(window, 1, 100, 0);
     if (!VideoRecorder_Prepare(window, &config))
     {
+        HideVideoIndicators();
         DestroyWindow(window);
         VideoRecorder_Shutdown();
         return 3;
@@ -5093,6 +5177,7 @@ static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware)
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    HideVideoIndicators();
     VideoRecorder_Shutdown();
     if (IsWindow(window)) DestroyWindow(window);
     return g_videoSelfTestResult;
@@ -5115,7 +5200,8 @@ int WINAPI wWinMain(
         RegisterWindowClasses();
         return RunVideoSelfTest(
             ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video-audio"),
-            ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video-software"));
+            ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video-software"),
+            ContainsTextInsensitive(GetCommandLineW(), L"-60"));
     }
     if (ContainsTextInsensitive(GetCommandLineW(), L"--self-test"))
     {

@@ -10,7 +10,7 @@ Lightweight Windows screenshot, burst-capture, and MP4 screen-recording tool. Th
 
 | Build | Script | Output | Notes |
 |---|---|---|---|
-| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~95 KB) | `/NODEFAULTLIB`, no CRT. Primary build with live MP4. |
+| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~99 KiB) | `/NODEFAULTLIB`, no CRT. Primary build with live MP4. |
 | .NET Framework | `build.ps1` | `build\netfx\ㅋㅊ.exe` (~37 KB) | Builds with system `csc.exe`, no SDK needed. |
 | .NET 10 R2R | `build-dotnet.ps1` | `build\dotnet-r2r\ㅋㅊ.exe` | Requires .NET 10 SDK. |
 
@@ -54,6 +54,8 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 (Start-Process $exe -ArgumentList '--self-test-video' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-audio' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-audio-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process (Resolve-Path '.\build\netfx\ㅋㅊ.exe') -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process (Resolve-Path '.\build\dotnet-r2r\ㅋㅊ.exe') -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
@@ -68,7 +70,7 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 - DLL loading: always `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never plain `LoadLibraryW` (DLL planting hardening).
 - Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add a startup-time codec import or a bundled codec.
 - PNG encoding must request `GUID_WICPixelFormat32bppBGRA`, force DIB alpha bytes to `0xFF`, and reject any format renegotiation. Requesting `32bppBGR` lets the PNG encoder silently select 24bpp BGR while retaining a four-byte source stride, corrupting colors and horizontal sampling.
-- Binary size baseline is about 95 KB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
+- Binary size baseline is about 99 KiB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
 
 ### Live video recorder
 
@@ -78,6 +80,9 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 - `g_videoDeviceCache` persists across recordings. Check `GetDeviceRemovedReason`, invalidate it after duplication/device failures, and audit COM refcounts when editing.
 - The D3D11 device is multithread-protected because Media Foundation and the recorder share it. Removing that protection can hang `IMFSinkWriter::WriteSample`.
 - One encoder thread owns Sink Writer calls. WASAPI uses a fixed two-second ring; its capture thread must be signaled and joined before COM objects or ring memory are released.
+- Sink Writer throttling is disabled together with explicit queue bounds. Use WASAPI packet QPC timestamps and ongoing silence filling; never defer all silence to Stop or let DXGI wait timeout skip audio completion.
+- Stop latches the UI state and removes the border immediately. Queued Ready/Progress messages must not restart countdown or overwrite Finalizing. After eight seconds the controller offers a user-confirmed process exit, not encoder-thread termination.
+- Recorder changes require `--self-test-video-60` and `--self-test-video-audio-60`: eight seconds at up to 1080p60, Stop handling, and actual encoded sample timelines.
 - Active output is `.partial.mp4`; only successful Finalize may rename it to `.mp4`. Failures delete the partial file.
 - MP4 clipboard copy is Unicode `CF_HDROP` plus Preferred DropEffect, not MP4 bytes. Keep the double-NUL file-list terminator.
 - Video controls and indicators must not be initialized at application startup. Preserve lazy loading and cold-start behavior.
@@ -116,7 +121,7 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 
 ### Adding a capture-path optimization
 1. Decide which build(s) to touch. Native is the fast path; changes there have the largest impact.
-2. Run all seven self-tests after the change: five native tests and the two managed baseline tests. `--self-test-dxgi` exercises burst cache reuse; video tests exercise hardware-preferred MP4, AAC, and forced software fallback.
+2. Run all nine self-tests after the change: seven native tests and the two managed baseline tests. `--self-test-dxgi` exercises burst cache reuse; video tests exercise hardware-preferred MP4, AAC, 60 FPS stop handling, and forced software fallback.
 3. If the change affects timing (intervals, priorities, sleeps), test with a real burst — self-tests run a 1-frame burst and won't catch jitter regressions.
 
 ### Adding a UI control to the native build

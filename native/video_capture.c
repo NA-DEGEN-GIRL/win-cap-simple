@@ -83,6 +83,7 @@ typedef struct AUDIO_PACKET
     DWORD offset;
     DWORD bytes;
     UINT32 frames;
+    LONGLONG timestamp100ns;
 } AUDIO_PACKET;
 
 typedef struct AUDIO_CAPTURE
@@ -100,6 +101,7 @@ typedef struct AUDIO_CAPTURE
     CRITICAL_SECTION lock;
     BOOL lockInitialized;
     BYTE *ring;
+    BYTE *scratch;
     DWORD ringCapacity;
     DWORD ringUsed;
     DWORD writeOffset;
@@ -107,7 +109,6 @@ typedef struct AUDIO_CAPTURE
     UINT packetRead;
     UINT packetWrite;
     UINT packetCount;
-    ULONGLONG lostFrames;
     volatile LONG failed;
     BOOL initialized;
 } AUDIO_CAPTURE;
@@ -152,6 +153,7 @@ typedef struct VIDEO_SESSION
     UINT framesWritten;
     UINT droppedFrames;
     ULONGLONG audioFramesWritten;
+    LONGLONG start100ns;
     BOOL audioDeviceLost;
     BOOL haveDesktopFrame;
     HCURSOR cursorHandle;
@@ -557,7 +559,6 @@ static void AudioDropOldestLocked(AUDIO_CAPTURE *audio)
     packet = &audio->packets[audio->packetRead];
     if (packet->bytes <= audio->ringUsed) audio->ringUsed -= packet->bytes;
     else audio->ringUsed = 0;
-    audio->lostFrames += packet->frames;
     audio->packetRead = (audio->packetRead + 1) % VIDEO_AUDIO_PACKET_COUNT;
     --audio->packetCount;
 }
@@ -578,7 +579,7 @@ static void AudioCopyToRing(AUDIO_CAPTURE *audio, DWORD offset, const BYTE *sour
     }
 }
 
-static void AudioPush(AUDIO_CAPTURE *audio, const BYTE *data, UINT32 frames, DWORD flags)
+static void AudioPush(AUDIO_CAPTURE *audio, const BYTE *data, UINT32 frames, DWORD flags, LONGLONG timestamp100ns)
 {
     AUDIO_PACKET *packet;
     DWORD bytes;
@@ -587,9 +588,6 @@ static void AudioPush(AUDIO_CAPTURE *audio, const BYTE *data, UINT32 frames, DWO
     bytes = frames * audio->format.Format.nBlockAlign;
     if (!bytes || bytes > audio->ringCapacity)
     {
-        EnterCriticalSection(&audio->lock);
-        audio->lostFrames += frames;
-        LeaveCriticalSection(&audio->lock);
         return;
     }
     silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
@@ -602,6 +600,7 @@ static void AudioPush(AUDIO_CAPTURE *audio, const BYTE *data, UINT32 frames, DWO
     packet->offset = audio->writeOffset;
     packet->bytes = bytes;
     packet->frames = frames;
+    packet->timestamp100ns = timestamp100ns;
     AudioCopyToRing(audio, packet->offset, data, bytes, silent);
     audio->writeOffset = (audio->writeOffset + bytes) % audio->ringCapacity;
     audio->ringUsed += bytes;
@@ -644,7 +643,7 @@ static DWORD WINAPI AudioCaptureThread(void *parameter)
             InterlockedExchange(&audio->failed, 1);
             break;
         }
-        while (packetFrames)
+        while (packetFrames && WaitForSingleObject(audio->stopEvent, 0) != WAIT_OBJECT_0)
         {
             data = 0;
             frames = 0;
@@ -657,7 +656,17 @@ static DWORD WINAPI AudioCaptureThread(void *parameter)
                 InterlockedExchange(&audio->failed, 1);
                 break;
             }
-            AudioPush(audio, data, frames, flags);
+            if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)
+            {
+                LARGE_INTEGER now;
+                LARGE_INTEGER frequency;
+                QueryPerformanceCounter(&now);
+                QueryPerformanceFrequency(&frequency);
+                qpcPosition = (UINT64)(now.QuadPart / frequency.QuadPart) * 10000000ULL +
+                    (UINT64)(now.QuadPart % frequency.QuadPart) * 10000000ULL / frequency.QuadPart;
+                qpcPosition -= (UINT64)frames * 10000000ULL / audio->format.Format.nSamplesPerSec;
+            }
+            AudioPush(audio, data, frames, flags, (LONGLONG)qpcPosition);
             IAudioCaptureClient_ReleaseBuffer(audio->capture, frames);
             result = IAudioCaptureClient_GetNextPacketSize(audio->capture, &packetFrames);
             if (FAILED(result))
@@ -754,7 +763,8 @@ static BOOL AudioInitialize(AUDIO_CAPTURE *audio, HANDLE stopEvent)
         audio->ringCapacity = audio->bufferFrames * audio->format.Format.nBlockAlign * 2;
     }
     audio->ring = (BYTE *)HeapAlloc(GetProcessHeap(), 0, audio->ringCapacity);
-    if (!audio->ring)
+    audio->scratch = (BYTE *)HeapAlloc(GetProcessHeap(), 0, audio->ringCapacity);
+    if (!audio->ring || !audio->scratch)
     {
         AudioRelease(audio);
         return FALSE;
@@ -786,8 +796,8 @@ static void AudioStop(AUDIO_CAPTURE *audio)
     if (audio->thread)
     {
         if (audio->stopEvent) SetEvent(audio->stopEvent);
-        IAudioClient_Stop(audio->client);
         WaitForSingleObject(audio->thread, INFINITE);
+        IAudioClient_Stop(audio->client);
         CloseHandle(audio->thread);
         audio->thread = 0;
     }
@@ -797,16 +807,11 @@ static void AudioStop(AUDIO_CAPTURE *audio)
     }
 }
 
-static BOOL AudioPeekPacket(AUDIO_CAPTURE *audio, AUDIO_PACKET *packet, ULONGLONG *lostFrames)
+static BOOL AudioPeekPacket(AUDIO_CAPTURE *audio, AUDIO_PACKET *packet)
 {
     BOOL havePacket = FALSE;
     if (!audio || !audio->initialized) return FALSE;
     EnterCriticalSection(&audio->lock);
-    if (lostFrames)
-    {
-        *lostFrames = audio->lostFrames;
-        audio->lostFrames = 0;
-    }
     if (audio->packetCount)
     {
         *packet = audio->packets[audio->packetRead];
@@ -852,6 +857,7 @@ static void AudioRelease(AUDIO_CAPTURE *audio)
     if (audio->enumerator) IMMDeviceEnumerator_Release(audio->enumerator);
     if (audio->event) CloseHandle(audio->event);
     if (audio->ring) HeapFree(GetProcessHeap(), 0, audio->ring);
+    if (audio->scratch) HeapFree(GetProcessHeap(), 0, audio->scratch);
     if (audio->lockInitialized) DeleteCriticalSection(&audio->lock);
     ZeroMemory(audio, sizeof(*audio));
 }
@@ -1020,6 +1026,7 @@ static HRESULT CreateSinkWriter(VIDEO_SESSION *session, BOOL hardware, BOOL incl
     result = g_videoRuntime.mfCreateAttributes(&attributes, 4);
     if (SUCCEEDED(result)) result = IMFAttributes_SetUINT32(attributes, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware);
     if (SUCCEEDED(result)) result = IMFAttributes_SetUINT32(attributes, &MF_LOW_LATENCY, TRUE);
+    if (SUCCEEDED(result)) result = IMFAttributes_SetUINT32(attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
     if (SUCCEEDED(result) && hardware && session->dxgiManager)
     {
         result = IMFAttributes_SetUnknown(attributes, &MF_SINK_WRITER_D3D_MANAGER, (IUnknown *)session->dxgiManager);
@@ -1424,6 +1431,17 @@ static HRESULT WriteSoftwareFrame(VIDEO_SESSION *session, ID3D11Texture2D *input
     return result;
 }
 
+static HRESULT CheckWriterQueue(VIDEO_SESSION *session, DWORD stream, ULONGLONG limit)
+{
+    MF_SINK_WRITER_STATISTICS stats;
+    HRESULT result;
+    ZeroMemory(&stats, sizeof(stats));
+    stats.cb = sizeof(stats);
+    result = IMFSinkWriter_GetStatistics(session->writer, stream, &stats);
+    if (FAILED(result)) return result;
+    return stats.dwByteCountQueued < limit ? S_OK : MF_E_NOTACCEPTING;
+}
+
 static HRESULT WriteAudioBytes(VIDEO_SESSION *session, const BYTE *bytes, DWORD byteCount, UINT32 frames)
 {
     IMFSample *sample = 0;
@@ -1436,7 +1454,8 @@ static HRESULT WriteAudioBytes(VIDEO_SESSION *session, const BYTE *bytes, DWORD 
     UINT32 sampleRate = session->audio.format.Format.nSamplesPerSec;
     HRESULT result;
     if (!frames || !sampleRate) return S_OK;
-    result = g_videoRuntime.mfCreateMemoryBuffer(byteCount, &buffer);
+    result = CheckWriterQueue(session, session->audioStream, session->audio.ringCapacity);
+    if (SUCCEEDED(result)) result = g_videoRuntime.mfCreateMemoryBuffer(byteCount, &buffer);
     if (SUCCEEDED(result)) result = IMFMediaBuffer_Lock(buffer, &destination, &maxLength, &currentLength);
     if (SUCCEEDED(result))
     {
@@ -1451,7 +1470,7 @@ static HRESULT WriteAudioBytes(VIDEO_SESSION *session, const BYTE *bytes, DWORD 
     sampleDuration = (LONGLONG)((ULONGLONG)frames * 10000000ULL / sampleRate);
     if (SUCCEEDED(result)) result = IMFSample_SetSampleTime(sample, sampleTime);
     if (SUCCEEDED(result)) result = IMFSample_SetSampleDuration(sample, sampleDuration);
-    if (SUCCEEDED(result)) result = IMFSinkWriter_WriteSample(session->writer, session->audioStream, sample);
+    if (SUCCEEDED(result)) { g_videoLastStage = 310; result = IMFSinkWriter_WriteSample(session->writer, session->audioStream, sample); }
     if (SUCCEEDED(result)) session->audioFramesWritten += frames;
     if (sample) IMFSample_Release(sample);
     if (buffer) IMFMediaBuffer_Release(buffer);
@@ -1473,62 +1492,56 @@ static HRESULT WriteAudioSilence(VIDEO_SESSION *session, ULONGLONG frames)
     return result;
 }
 
-static HRESULT DrainAudio(VIDEO_SESSION *session)
+static HRESULT DrainAudio(VIDEO_SESSION *session, LONGLONG elapsed100ns, BOOL finalDrain)
 {
     AUDIO_PACKET packet;
-    ULONGLONG lostFrames;
-    IMFMediaBuffer *temporary = 0;
-    BYTE *destination = 0;
-    DWORD maxLength = 0;
-    DWORD currentLength = 0;
+    LONGLONG packetStart;
+    LONGLONG packetEnd;
+    LONGLONG targetFrames;
+    LONGLONG silenceTarget;
+    LONGLONG written;
+    UINT32 skip;
+    UINT32 frames;
+    UINT rate = session->audio.format.Format.nSamplesPerSec;
+    UINT blockAlign = session->audio.format.Format.nBlockAlign;
+    UINT remaining = VIDEO_AUDIO_PACKET_COUNT;
     HRESULT result = S_OK;
 
     if (!session->audio.initialized) return S_OK;
-    for (;;)
+    // Allow packet delivery latency, then fill genuine silence on the QPC timeline.
+    if (!finalDrain) elapsed100ns -= 1000000;
+    if (elapsed100ns <= 0) return S_OK;
+    targetFrames = elapsed100ns * rate / 10000000LL;
+    silenceTarget = targetFrames;
+    while (remaining-- && SUCCEEDED(result))
     {
-        lostFrames = 0;
-        if (!AudioPeekPacket(&session->audio, &packet, &lostFrames))
+        if (!AudioPeekPacket(&session->audio, &packet)) break;
+        packetStart = (packet.timestamp100ns - session->start100ns) * rate / 10000000LL;
+        packetEnd = packetStart + packet.frames;
+        if (packetEnd > targetFrames && !finalDrain)
         {
-            if (lostFrames) result = WriteAudioSilence(session, lostFrames);
+            if (packetStart < silenceTarget) silenceTarget = packetStart;
             break;
         }
-        if (lostFrames)
+        if (!AudioPopPacket(&session->audio, session->audio.scratch, session->audio.ringCapacity, &packet)) break;
+        // The producer can drop a queued packet between peek and pop.
+        packetStart = (packet.timestamp100ns - session->start100ns) * rate / 10000000LL;
+        packetEnd = packetStart + packet.frames;
+        written = (LONGLONG)session->audioFramesWritten;
+        if (packetEnd <= written || packetStart >= targetFrames) continue;
+        if (packetStart > written)
         {
-            result = WriteAudioSilence(session, lostFrames);
+            result = WriteAudioSilence(session, (ULONGLONG)(packetStart - written));
             if (FAILED(result)) break;
+            written = (LONGLONG)session->audioFramesWritten;
         }
-        result = g_videoRuntime.mfCreateMemoryBuffer(packet.bytes, &temporary);
-        if (FAILED(result)) break;
-        result = IMFMediaBuffer_Lock(temporary, &destination, &maxLength, &currentLength);
-        if (SUCCEEDED(result))
-        {
-            if (!AudioPopPacket(&session->audio, destination, maxLength, &packet))
-            {
-                IMFMediaBuffer_Unlock(temporary);
-                IMFMediaBuffer_Release(temporary);
-                temporary = 0;
-                continue;
-            }
-            IMFMediaBuffer_Unlock(temporary);
-            result = IMFMediaBuffer_SetCurrentLength(temporary, packet.bytes);
-        }
-        if (SUCCEEDED(result))
-        {
-            IMFSample *sample = 0;
-            LONGLONG sampleTime = (LONGLONG)(session->audioFramesWritten * 10000000ULL / session->audio.format.Format.nSamplesPerSec);
-            LONGLONG duration = (LONGLONG)((ULONGLONG)packet.frames * 10000000ULL / session->audio.format.Format.nSamplesPerSec);
-            result = g_videoRuntime.mfCreateSample(&sample);
-            if (SUCCEEDED(result)) result = IMFSample_AddBuffer(sample, temporary);
-            if (SUCCEEDED(result)) result = IMFSample_SetSampleTime(sample, sampleTime);
-            if (SUCCEEDED(result)) result = IMFSample_SetSampleDuration(sample, duration);
-            if (SUCCEEDED(result)) result = IMFSinkWriter_WriteSample(session->writer, session->audioStream, sample);
-            if (SUCCEEDED(result)) session->audioFramesWritten += packet.frames;
-            if (sample) IMFSample_Release(sample);
-        }
-        IMFMediaBuffer_Release(temporary);
-        temporary = 0;
-        if (FAILED(result)) break;
+        skip = (UINT32)(written - packetStart);
+        if (packetEnd > targetFrames) packetEnd = targetFrames;
+        frames = (UINT32)(packetEnd - written);
+        result = WriteAudioBytes(session, session->audio.scratch + skip * blockAlign, frames * blockAlign, frames);
     }
+    if (SUCCEEDED(result) && silenceTarget > (LONGLONG)session->audioFramesWritten)
+        result = WriteAudioSilence(session, (ULONGLONG)silenceTarget - session->audioFramesWritten);
     return result;
 }
 
@@ -1683,9 +1696,15 @@ static VIDEO_RECORD_ERROR PrepareSession(VIDEO_SESSION *session)
 
 static HRESULT WriteScheduledFrame(VIDEO_SESSION *session, LONGLONG frameIndex)
 {
-    ID3D11Texture2D *inputTexture = ComposeCursor(session);
+    ID3D11Texture2D *inputTexture;
     LONGLONG sampleTime = frameIndex * 10000000LL / session->fps;
     LONGLONG sampleDuration = 10000000LL / session->fps;
+    ULONGLONG frameBytes = (ULONGLONG)session->width * session->height;
+    frameBytes = session->hardware ? frameBytes * 3 / 2 : frameBytes * 4;
+    HRESULT result = CheckWriterQueue(session, session->videoStream, frameBytes * 4);
+    if (result == MF_E_NOTACCEPTING) return MF_E_SAMPLEALLOCATOR_EMPTY;
+    if (FAILED(result)) return result;
+    inputTexture = ComposeCursor(session);
     if (session->hardware)
     {
         return WriteHardwareFrame(session, inputTexture, sampleTime, sampleDuration);
@@ -1708,12 +1727,14 @@ static VIDEO_RECORD_ERROR RunRecording(VIDEO_SESSION *session, ULONGLONG *durati
     DWORD taskIndex = 0;
     HANDLE mmcss = 0;
 
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    session->start100ns = start.QuadPart / frequency.QuadPart * 10000000LL +
+        start.QuadPart % frequency.QuadPart * 10000000LL / frequency.QuadPart;
     if (session->audio.initialized && !AudioBegin(&session->audio))
     {
         return VIDEO_ERROR_DEVICE_LOST;
     }
-    QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&start);
     session->started = TRUE;
     if (g_videoRuntime.avSetMmThreadCharacteristics)
     {
@@ -1757,6 +1778,7 @@ static VIDEO_RECORD_ERROR RunRecording(VIDEO_SESSION *session, ULONGLONG *durati
             session->droppedFrames += (UINT)(expectedIndex - frameIndex);
             frameIndex = expectedIndex;
         }
+        if (IsStopRequested()) break;
         result = WriteScheduledFrame(session, frameIndex);
         if (result == MF_E_SAMPLEALLOCATOR_EMPTY)
         {
@@ -1771,9 +1793,11 @@ static VIDEO_RECORD_ERROR RunRecording(VIDEO_SESSION *session, ULONGLONG *durati
             ++session->framesWritten;
         }
         ++frameIndex;
+        QueryPerformanceCounter(&now);
+        elapsed100ns = (now.QuadPart - start.QuadPart) * 10000000LL / frequency.QuadPart;
         if (session->audio.initialized)
         {
-            result = DrainAudio(session);
+            result = DrainAudio(session, elapsed100ns, FALSE);
             if (FAILED(result)) break;
             if (InterlockedCompareExchange(&session->audio.failed, 0, 0))
             {
@@ -1791,18 +1815,12 @@ static VIDEO_RECORD_ERROR RunRecording(VIDEO_SESSION *session, ULONGLONG *durati
 
     QueryPerformanceCounter(&now);
     elapsed100ns = (now.QuadPart - start.QuadPart) * 10000000LL / frequency.QuadPart;
+    if (result == DXGI_ERROR_WAIT_TIMEOUT || result == MF_E_SAMPLEALLOCATOR_EMPTY) result = S_OK;
     if (session->audio.initialized)
     {
+        g_videoLastStage = 400;
         AudioStop(&session->audio);
-        if (SUCCEEDED(result)) result = DrainAudio(session);
-        if (SUCCEEDED(result))
-        {
-            ULONGLONG targetFrames = (ULONGLONG)elapsed100ns * session->audio.format.Format.nSamplesPerSec / 10000000ULL;
-            if (targetFrames > session->audioFramesWritten)
-            {
-                result = WriteAudioSilence(session, targetFrames - session->audioFramesWritten);
-            }
-        }
+        if (SUCCEEDED(result)) result = DrainAudio(session, elapsed100ns, TRUE);
     }
     if (mmcss && g_videoRuntime.avRevertMmThreadCharacteristics)
     {
@@ -1818,6 +1836,7 @@ static VIDEO_RECORD_RESULT *FinalizeSession(VIDEO_SESSION *session, ULONGLONG du
     VIDEO_RECORD_RESULT *result;
     HRESULT status;
     SetRecorderState(VIDEO_STATE_FINALIZING);
+    g_videoLastStage = 500;
     status = IMFSinkWriter_Finalize(session->writer);
     if (FAILED(status))
     {
@@ -1932,6 +1951,7 @@ static DWORD WINAPI VideoRecorderThread(void *parameter)
 
 FailedWithSession:
     resetDeviceCache = error == VIDEO_ERROR_D3D || error == VIDEO_ERROR_DUPLICATION || error == VIDEO_ERROR_DEVICE_LOST;
+    ReleaseSinkWriter(session);
     DeleteFileW(session->partialPath);
     SessionRelease(session);
     HeapFree(GetProcessHeap(), 0, session);
@@ -2013,7 +2033,60 @@ UINT VideoRecorder_GetDiagnosticStage(void)
     return g_videoLastStage;
 }
 
-BOOL VideoRecorder_VerifyOutput(const WCHAR *path, BOOL requireAudio)
+static BOOL VerifyStreamSamples(IMFSourceReader *reader, DWORD stream, ULONGLONG expectedDuration, ULONGLONG tolerance)
+{
+    PROPVARIANT position;
+    IMFSample *sample;
+    DWORD flags;
+    DWORD bytes;
+    LONGLONG time;
+    LONGLONG duration;
+    ULONGLONG end = 0;
+    UINT count = 0;
+    UINT attempts = 0;
+    HRESULT result;
+    ZeroMemory(&position, sizeof(position));
+    position.vt = VT_I8;
+    result = IMFSourceReader_SetStreamSelection(reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (SUCCEEDED(result)) result = IMFSourceReader_SetStreamSelection(reader, stream, TRUE);
+    if (SUCCEEDED(result)) result = IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &position);
+    while (SUCCEEDED(result) && attempts++ < 100000)
+    {
+        sample = 0;
+        flags = 0;
+        result = IMFSourceReader_ReadSample(reader, stream, 0, 0, &flags, &time, &sample);
+        if (sample)
+        {
+            duration = 0;
+            bytes = 0;
+            IMFSample_GetSampleDuration(sample, &duration);
+            IMFSample_GetTotalLength(sample, &bytes);
+            if (bytes)
+            {
+                ++count;
+                if (time + duration > (LONGLONG)end) end = (ULONGLONG)(time + duration);
+            }
+            IMFSample_Release(sample);
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+        {
+            BOOL valid = SUCCEEDED(result) && count > 0 && end + tolerance >= expectedDuration && end <= expectedDuration + tolerance;
+            if (!valid)
+            {
+                char text[192];
+                DWORD written;
+                wsprintfA(text, "stream verification: stream=%u samples=%u end_ms=%u expected_ms=%u hr=0x%08x\r\n",
+                    stream, count, (UINT)(end / 10000), (UINT)(expectedDuration / 10000), (UINT)result);
+                WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)lstrlenA(text), &written, 0);
+            }
+            return valid;
+        }
+        if (flags & MF_SOURCE_READERF_ERROR) return FALSE;
+    }
+    return FALSE;
+}
+
+BOOL VideoRecorder_VerifyOutput(const VIDEO_RECORD_RESULT *recording, BOOL requireAudio)
 {
     IMFSourceReader *reader = 0;
     IMFMediaType *type = 0;
@@ -2022,7 +2095,12 @@ BOOL VideoRecorder_VerifyOutput(const WCHAR *path, BOOL requireAudio)
     BOOL videoOk = FALSE;
     BOOL audioOk = !requireAudio;
     BOOL comInitialized = FALSE;
-    if (!path || !path[0] || !LoadVideoRuntime()) return FALSE;
+    ULONGLONG frameSize = 0;
+    ULONGLONG frameRate = 0;
+    ULONGLONG actualRate = 0;
+    ULONGLONG minimumRate = 0;
+    ULONGLONG rateTolerance = 0;
+    if (!recording || !recording->path[0] || !LoadVideoRuntime()) return FALSE;
     result = g_videoRuntime.coInitializeEx(0, COINIT_MULTITHREADED);
     if (SUCCEEDED(result)) comInitialized = TRUE;
     else if (result != RPC_E_CHANGED_MODE) return FALSE;
@@ -2036,11 +2114,33 @@ BOOL VideoRecorder_VerifyOutput(const WCHAR *path, BOOL requireAudio)
         }
         g_videoRuntime.mediaFoundationStarted = TRUE;
     }
-    result = g_videoRuntime.mfCreateSourceReaderFromURL(path, 0, &reader);
+    result = g_videoRuntime.mfCreateSourceReaderFromURL(recording->path, 0, &reader);
     if (SUCCEEDED(result)) result = IMFSourceReader_GetNativeMediaType(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &type);
     if (SUCCEEDED(result) && SUCCEEDED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype)))
     {
-        videoOk = SameGuidValue(&subtype, &MFVideoFormat_H264);
+        IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frameSize);
+        IMFMediaType_GetUINT64(type, &MF_MT_FRAME_RATE, &frameRate);
+        // The MP4 reader reports average frame rate when scheduled frames were dropped.
+        if ((UINT32)frameRate && recording->framesWritten)
+        {
+            actualRate = (frameRate >> 32) * 1000 / (UINT32)frameRate;
+            minimumRate = (ULONGLONG)recording->fps * 1000 * recording->framesWritten /
+                ((ULONGLONG)recording->framesWritten + recording->droppedFrames);
+            rateTolerance = (ULONGLONG)recording->fps * 1000 / recording->framesWritten + 2;
+        }
+        videoOk = SameGuidValue(&subtype, &MFVideoFormat_H264) &&
+            frameSize == PackRatio(recording->width, recording->height) &&
+            actualRate && actualRate + rateTolerance >= minimumRate &&
+            actualRate <= (ULONGLONG)recording->fps * 1000 + rateTolerance;
+        if (!videoOk)
+        {
+            char text[192];
+            DWORD written;
+            wsprintfA(text, "video media type: fps=%u/%u expected=%u size=%ux%u expected=%ux%u\r\n",
+                (UINT)(frameRate >> 32), (UINT)frameRate, recording->fps,
+                (UINT)(frameSize >> 32), (UINT)frameSize, recording->width, recording->height);
+            WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)lstrlenA(text), &written, 0);
+        }
     }
     if (type) { IMFMediaType_Release(type); type = 0; }
     if (reader && requireAudio)
@@ -2052,6 +2152,8 @@ BOOL VideoRecorder_VerifyOutput(const WCHAR *path, BOOL requireAudio)
         }
     }
     if (type) IMFMediaType_Release(type);
+    if (videoOk) videoOk = VerifyStreamSamples(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, recording->duration100ns, 2500000);
+    if (audioOk && requireAudio) audioOk = VerifyStreamSamples(reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, recording->duration100ns, 800000);
     if (reader) IMFSourceReader_Release(reader);
     if (comInitialized) g_videoRuntime.coUninitialize();
     return videoOk && audioOk;

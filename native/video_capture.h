@@ -79,7 +79,7 @@ void VideoRecorder_Shutdown(void);
 BOOL VideoRecorder_IsActive(void);
 VIDEO_RECORD_STATE VideoRecorder_GetState(void);
 UINT VideoRecorder_GetDiagnosticStage(void);
-BOOL VideoRecorder_VerifyOutput(const WCHAR *path, BOOL requireAudio);
+BOOL VideoRecorder_VerifyOutput(const VIDEO_RECORD_RESULT *recording, BOOL requireAudio);
 const WCHAR *VideoRecorder_GetErrorText(VIDEO_RECORD_ERROR error);
 void VideoRecorder_FreeResult(VIDEO_RECORD_RESULT *result);
 

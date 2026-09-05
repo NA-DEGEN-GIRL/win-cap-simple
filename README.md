@@ -73,6 +73,8 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms 빌드
 4. 상태가 `Preparing`에서 선택적 카운트다운을 거쳐 `REC HH:MM:SS`로 바뀝니다.
 5. 작은 컨트롤러의 Stop 또는 `Esc`로 종료합니다.
 
+Stop을 누르면 영역 테두리가 즉시 사라지고 `Finalizing`이 표시됩니다. 8초 안에 종료되지 않으면 컨트롤러에 `Exit` 버튼이 활성화됩니다. 이를 눌러 종료를 확인하면 앱을 강제 종료하므로 미완료 녹화는 손실될 수 있습니다.
+
 녹화 엔진은 DXGI Output Duplication으로 데스크톱 프레임을 받고, D3D11 Video Processor로 BGRA를 NV12로 변환한 다음 Media Foundation Sink Writer로 MP4를 작성합니다. 하드웨어 H.264 경로를 먼저 협상하며 사용할 수 없으면 CPU readback과 소프트웨어 H.264로 전환하고 실제 FPS를 30으로 제한합니다.
 
 시스템 오디오는 WASAPI loopback으로 캡처합니다. 준비 단계에서 오디오를 열 수 없으면 무음으로 계속할지 묻습니다. 녹화 중 장치가 사라지면 영상은 계속 기록하고 남은 오디오 구간은 무음으로 채웁니다.
@@ -117,7 +119,8 @@ Burst 프레임:
 - 첫 Record에서 만든 D3D11 장치와 동적 함수 포인터는 이후 녹화에 재사용합니다. 제거된 장치는 무효화하고 다음 녹화에서 다시 만듭니다.
 - 하드웨어 녹화는 GPU에서 영역 복사와 NV12 변환을 수행하고 Media Foundation에 DXGI surface를 전달합니다.
 - 녹화 타임라인은 QPC 기준입니다. 인코더가 늦으면 대기열을 늘리지 않고 예정 프레임을 드롭해 UI와 오디오가 계속 뒤처지는 것을 막습니다.
-- 오디오는 이벤트 방식 캡처와 고정 2초 링 버퍼를 사용합니다.
+- 오디오는 이벤트 방식 캡처, 고정 2초 링 버퍼와 재사용 읽기 버퍼를 사용합니다. 패킷의 QPC 시각으로 무음 구간을 녹화 중에 채우므로 Stop 이후에 긴 무음을 몰아서 인코딩하지 않습니다.
+- Sink Writer의 기본 입력 대기를 끄고 영상·오디오 대기열 크기를 검사합니다. 영상 대기열이 가득 차면 프레임을 건너뛰고, 오디오 적체가 한도를 넘으면 오류로 종료합니다.
 - 하드웨어 녹화 경로에서는 완료 후 마지막 프레임 미리보기를 만들 때만 전체 프레임을 CPU로 읽습니다. 소프트웨어 fallback은 재사용 staging texture에서 프레임을 읽습니다.
 - Burst는 1ms 타이머 해상도, MMCSS/우선순위 범위, 연속 RAM 프레임 블록과 픽셀 재복사 없는 BMP 저장 경로를 사용합니다.
 - Display Burst는 DXGI Output Duplication과 캐시된 D3D11 장치를 사용하고 실패 시 GDI로 전환합니다.
@@ -144,6 +147,8 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 (Start-Process $exe -ArgumentList '--self-test-video' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-audio' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-audio-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
 - `--self-test`: BMP/PNG 이미지 캡처·저장과 PNG 크기·RGBA 포맷 회귀
@@ -151,8 +156,9 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 - `--self-test-video`: 짧은 실제 녹화, MP4 Finalize, H.264, 짝수 해상도, 타임스탬프, 파일 클립보드 구조
 - `--self-test-video-audio`: 위 검사와 AAC 시스템 오디오 스트림
 - `--self-test-video-software`: 커서 합성과 강제 소프트웨어 H.264 fallback
+- `--self-test-video-60`, `--self-test-video-audio-60`: 최대 1920×1080 영역에서 커서를 포함해 8초간 60FPS 요청 녹화. 하드웨어를 사용할 수 없으면 30FPS fallback도 검증합니다.
 
-종료 코드 `0`은 통과입니다. 동영상 self-test는 메시지 전용 숨은 창만 사용하고 사용자 클립보드는 변경하지 않습니다.
+종료 코드 `0`은 통과입니다. 동영상 self-test는 메시지 전용 숨은 창에서 실제 Stop 명령, 테두리 제거, 종료 상태 유지, 종료 지연 시 Exit 버튼을 검사합니다. 저장 파일을 다시 읽어 H.264/AAC 샘플, FPS, 해상도와 길이도 검증하며 사용자 클립보드는 변경하지 않습니다. 표준 출력을 리디렉션하면 실제 FPS·프레임·드롭·Stop 완료 시간을 볼 수 있습니다.
 
 ### OS 캐시와 백신 영향
 
@@ -231,6 +237,8 @@ build\dotnet-r2r\ㅋㅊ.exe  .NET 10 ReadyToRun WinForms build
 4. The state changes from `Preparing` through an optional countdown to `REC HH:MM:SS`.
 5. Stop from the compact controller or press `Esc`.
 
+Stop immediately removes the area border and shows `Finalizing`. If completion takes longer than eight seconds, an `Exit` button becomes available. Confirming Exit force-closes the app, so the unfinished recording may be lost.
+
 The recording engine obtains desktop frames through DXGI Output Duplication, converts BGRA to NV12 with the D3D11 Video Processor, and writes MP4 through Media Foundation Sink Writer. It negotiates a hardware H.264 path first. If that path is unavailable, it falls back to CPU readback and software H.264 and limits the effective frame rate to 30 FPS.
 
 System audio is captured with WASAPI loopback. If audio cannot be prepared, the app asks whether to continue silently. If the device disappears during recording, video continues and the remaining audio timeline is filled with silence.
@@ -275,7 +283,8 @@ An active recording is written to `.partial.mp4` and atomically renamed after a 
 - D3D11 devices and dynamic function pointers created for the first Record are cached for later recordings. Removed devices are invalidated and rebuilt on the next recording.
 - The hardware path performs crop and NV12 conversion on the GPU and passes DXGI surfaces to Media Foundation.
 - A QPC-based timeline drops scheduled frames instead of growing a queue when encoding falls behind, preventing accumulating UI and audio latency.
-- Audio uses event-driven capture and a fixed two-second ring buffer.
+- Audio uses event-driven capture, a fixed two-second ring buffer, and a reusable read buffer. Packet QPC timestamps place silent gaps on the timeline during recording, avoiding a large silence backlog after Stop.
+- Sink Writer input throttling is disabled with explicit video/audio queue limits. A full video queue drops scheduled frames; excessive audio backlog ends the session with an error.
 - On the hardware path, a full-frame CPU readback occurs only once for the final preview. The software fallback reads from a reusable staging texture.
 - Burst uses 1ms timer resolution, scoped MMCSS/priority changes, one contiguous RAM frame block, and a BMP path without an extra pixel copy.
 - Display Burst uses DXGI Output Duplication with a cached D3D11 device and falls back to GDI when required.
@@ -302,6 +311,8 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 (Start-Process $exe -ArgumentList '--self-test-video' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-audio' -WindowStyle Hidden -Wait -PassThru).ExitCode
 (Start-Process $exe -ArgumentList '--self-test-video-software' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
+(Start-Process $exe -ArgumentList '--self-test-video-audio-60' -WindowStyle Hidden -Wait -PassThru).ExitCode
 ```
 
 - `--self-test`: BMP/PNG capture and save, including PNG dimensions and RGBA format
@@ -309,8 +320,9 @@ $exe = Resolve-Path '.\build\ㅋㅊ.exe'
 - `--self-test-video`: short real recording, MP4 Finalize, H.264 stream, even dimensions, timestamps, and file-drop clipboard layout
 - `--self-test-video-audio`: all video checks plus an AAC system-audio stream
 - `--self-test-video-software`: cursor composition and forced software H.264 fallback
+- `--self-test-video-60`, `--self-test-video-audio-60`: eight seconds at a requested 60 FPS, with cursor composition and an area up to 1920×1080. The 30 FPS fallback is also checked when hardware encoding is unavailable.
 
-Exit code `0` means pass. Video self-tests use only a hidden message-only window and do not replace the user's clipboard.
+Exit code `0` means pass. Video self-tests use hidden message-only windows to check the actual Stop command, border removal, stable stopping state, and timeout Exit button. They reopen the file to verify H.264/AAC samples, FPS, dimensions, and duration without replacing the user's clipboard. Redirect standard output to see effective FPS, frames, drops, and Stop completion time.
 
 ### OS Cache and Antivirus Impact
 

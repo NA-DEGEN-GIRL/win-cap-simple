@@ -29,7 +29,13 @@ if (-not (Test-Path -LiteralPath $vcvars)) {
     throw "vcvars64.bat was not found."
 }
 
-Get-Process -Name $appName -ErrorAction SilentlyContinue | Stop-Process -Force
+$running = @(Get-Process -Name $appName -ErrorAction SilentlyContinue)
+foreach ($process in $running) {
+    Stop-Process -Id $process.Id -Force
+    if (-not $process.WaitForExit(5000)) {
+        throw "The running capture app did not exit before rebuilding."
+    }
+}
 
 if (Test-Path -LiteralPath $build) {
     $resolvedRoot = [IO.Path]::GetFullPath($root).TrimEnd('\')
