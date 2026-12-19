@@ -28,6 +28,28 @@ namespace WinCapSimple
         public static extern bool SetProcessDPIAware();
 
         [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        public static void EnablePerMonitorDpiAwareness()
+        {
+            // System-DPI awareness virtualizes coordinates on monitors whose scale differs from
+            // the primary, clipping the capture area. Per-monitor v2 keeps physical pixels.
+            try
+            {
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                {
+                    return;
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Windows before 10 1703.
+            }
+
+            SetProcessDPIAware();
+        }
+
+        [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
 
         [DllImport("user32.dll")]

@@ -12,7 +12,7 @@ namespace WinCapSimple
         {
             try
             {
-                NativeMethods.SetProcessDPIAware();
+                NativeMethods.EnablePerMonitorDpiAwareness();
             }
             catch
             {

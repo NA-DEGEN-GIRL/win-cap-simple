@@ -5183,6 +5183,24 @@ static int RunVideoSelfTest(BOOL includeAudio, BOOL forceSoftware, BOOL highFps)
     return g_videoSelfTestResult;
 }
 
+typedef BOOL (WINAPI *SetProcessDpiAwarenessContextProc)(HANDLE);
+
+static void EnablePerMonitorDpiAwareness(void)
+{
+    // System-DPI awareness virtualizes coordinates on monitors whose scale differs from the
+    // primary, so screen metrics, DXGI desktop coordinates, and BitBlt disagree and the capture
+    // area is clipped. Per-monitor v2 keeps every coordinate in physical pixels.
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    SetProcessDpiAwarenessContextProc setContext = user32
+        ? (SetProcessDpiAwarenessContextProc)GetProcAddress(user32, "SetProcessDpiAwarenessContext")
+        : 0;
+    if (setContext && setContext((HANDLE)(LONG_PTR)-4))
+    {
+        return;
+    }
+    SetProcessDPIAware();
+}
+
 int WINAPI wWinMain(
     _In_ HINSTANCE instance,
     _In_opt_ HINSTANCE previousInstance,
@@ -5194,7 +5212,7 @@ int WINAPI wWinMain(
     (void)previousInstance;
     (void)commandLine;
     g_instance = instance;
-    SetProcessDPIAware();
+    EnablePerMonitorDpiAwareness();
     if (ContainsTextInsensitive(GetCommandLineW(), L"--self-test-video"))
     {
         RegisterWindowClasses();
