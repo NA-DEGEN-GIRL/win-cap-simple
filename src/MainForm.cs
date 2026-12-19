@@ -39,6 +39,13 @@ namespace WinCapSimple
             ResumeLayout(false);
 
             SetStatus("Ready.");
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            // Deferred past first paint to keep icon extraction off the cold-start path.
+            // BeginInvoke needs a window handle, so it cannot be queued from the constructor.
             BeginInvoke(new MethodInvoker(ApplyWindowIcon));
         }
 
