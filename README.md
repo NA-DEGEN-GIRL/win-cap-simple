@@ -115,6 +115,8 @@ Burst 프레임:
 ### 성능 설계
 
 - 네이티브 실행 파일은 CRT 없이 링크되고 필요한 기능을 사용할 때만 무거운 구성 요소를 로드합니다.
+- 시작할 때 정적으로 가져오는 DLL은 kernel32, user32, gdi32뿐입니다. 저장 대화상자(comdlg32)와 D3D11/DXGI는 처음 사용할 때 System32에서 로드합니다.
+- 툴바 컨트롤 배치는 DeferWindowPos로 한 번에 적용하고, 크기가 같은 WM_SIZE에서는 다시 배치하지 않습니다.
 - Media Foundation, WASAPI, COM, MMCSS DLL은 첫 Record 전에는 로드되지 않습니다.
 - 첫 Record에서 만든 D3D11 장치와 동적 함수 포인터는 이후 녹화에 재사용합니다. 제거된 장치는 무효화하고 다음 녹화에서 다시 만듭니다.
 - 하드웨어 녹화는 GPU에서 영역 복사와 NV12 변환을 수행하고 Media Foundation에 DXGI surface를 전달합니다.
@@ -122,7 +124,7 @@ Burst 프레임:
 - 오디오는 이벤트 방식 캡처, 고정 2초 링 버퍼와 재사용 읽기 버퍼를 사용합니다. 패킷의 QPC 시각으로 무음 구간을 녹화 중에 채우므로 Stop 이후에 긴 무음을 몰아서 인코딩하지 않습니다.
 - Sink Writer의 기본 입력 대기를 끄고 영상·오디오 대기열 크기를 검사합니다. 영상 대기열이 가득 차면 프레임을 건너뛰고, 오디오 적체가 한도를 넘으면 오류로 종료합니다.
 - 하드웨어 녹화 경로에서는 완료 후 마지막 프레임 미리보기를 만들 때만 전체 프레임을 CPU로 읽습니다. 소프트웨어 fallback은 재사용 staging texture에서 프레임을 읽습니다.
-- Burst는 1ms 타이머 해상도, MMCSS/우선순위 범위, 연속 RAM 프레임 블록과 픽셀 재복사 없는 BMP 저장 경로를 사용합니다.
+- Burst는 1ms 타이머 해상도, MMCSS/우선순위 범위, 연속 RAM 프레임 블록과 픽셀 재복사 없는 BMP 저장 경로를 사용합니다. 프레임 복사는 바이트 반복 대신 `rep movsb` 기반 memcpy를 씁니다.
 - Display Burst는 DXGI Output Duplication과 캐시된 D3D11 장치를 사용하고 실패 시 GDI로 전환합니다.
 - PNG 인코더는 PNG 복사·저장 시에만, Burst MP4/GIF용 FFmpeg는 변환 요청 시에만 실행됩니다.
 
@@ -279,6 +281,8 @@ An active recording is written to `.partial.mp4` and atomically renamed after a 
 ### Performance Design
 
 - The native executable links without the CRT and loads expensive components only when their feature is requested.
+- At startup the only statically imported DLLs are kernel32, user32, and gdi32. The Save dialog (comdlg32) and D3D11/DXGI load from System32 on first use.
+- Toolbar layout is applied as one DeferWindowPos batch and skipped for WM_SIZE messages that keep the same size.
 - Media Foundation, WASAPI, COM, and MMCSS DLLs are not loaded before the first Record.
 - D3D11 devices and dynamic function pointers created for the first Record are cached for later recordings. Removed devices are invalidated and rebuilt on the next recording.
 - The hardware path performs crop and NV12 conversion on the GPU and passes DXGI surfaces to Media Foundation.
@@ -286,7 +290,7 @@ An active recording is written to `.partial.mp4` and atomically renamed after a 
 - Audio uses event-driven capture, a fixed two-second ring buffer, and a reusable read buffer. Packet QPC timestamps place silent gaps on the timeline during recording, avoiding a large silence backlog after Stop.
 - Sink Writer input throttling is disabled with explicit video/audio queue limits. A full video queue drops scheduled frames; excessive audio backlog ends the session with an error.
 - On the hardware path, a full-frame CPU readback occurs only once for the final preview. The software fallback reads from a reusable staging texture.
-- Burst uses 1ms timer resolution, scoped MMCSS/priority changes, one contiguous RAM frame block, and a BMP path without an extra pixel copy.
+- Burst uses 1ms timer resolution, scoped MMCSS/priority changes, one contiguous RAM frame block, and a BMP path without an extra pixel copy. Frame copies use a `rep movsb` memcpy instead of a byte loop.
 - Display Burst uses DXGI Output Duplication with a cached D3D11 device and falls back to GDI when required.
 - PNG encoding runs only for PNG copy/save actions, and FFmpeg runs only for a requested Burst export.
 

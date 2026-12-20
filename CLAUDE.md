@@ -10,7 +10,7 @@ Lightweight Windows screenshot, burst-capture, and MP4 screen-recording tool. Th
 
 | Build | Script | Output | Notes |
 |---|---|---|---|
-| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~99 KiB) | `/NODEFAULTLIB`, no CRT. Primary build with live MP4. |
+| Native Win32 (C) | `build-native.ps1` | `build\ㅋㅊ.exe` (~100 KiB) | `/NODEFAULTLIB`, no CRT. Primary build with live MP4. |
 | .NET Framework | `build.ps1` | `build\netfx\ㅋㅊ.exe` (~37 KB) | Builds with system `csc.exe`, no SDK needed. |
 | .NET 10 R2R | `build-dotnet.ps1` | `build\dotnet-r2r\ㅋㅊ.exe` | Requires .NET 10 SDK. |
 
@@ -67,10 +67,12 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 ### Native (`native/wincap_native.c`, `native/video_capture.c`)
 
 - Built with `/NODEFAULTLIB` + custom `wWinMainCRTStartup`. **Do not add CRT-dependent headers** (`<stdio.h>`, `<string.h>`, `<stdlib.h>`, etc.). The hand-rolled `memset`/`memcpy` registered via `#pragma function` is required by the compiler's intrinsic lowering — do not delete.
+- `memcpy` is `__movsb` (`rep movsb`, an x86/x64 intrinsic; the native build is x64-only). Do not turn it back into a byte loop: the compiler inlines it into every burst, DXGI, and clipboard frame copy, which then run 2-5x slower.
 - DLL loading: always `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never plain `LoadLibraryW` (DLL planting hardening).
+- The import table is only `kernel32`, `user32`, and `gdi32`. Use `ShowSaveFileDialog` for comdlg32 and `LazyCreateDXGIFactory1`/`LazyD3D11CreateDevice` (`video_capture.c`) for dxgi/d3d11; they resolve on first use. Do not add import libraries to `build-native.ps1`: every statically imported DLL and its dependency chain loads on each launch (comdlg32/d3d11/dxgi added nine modules and about 1.7 MB of working set).
 - Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add a startup-time codec import or a bundled codec.
 - PNG encoding must request `GUID_WICPixelFormat32bppBGRA`, force DIB alpha bytes to `0xFF`, and reject any format renegotiation. Requesting `32bppBGR` lets the PNG encoder silently select 24bpp BGR while retaining a four-byte source stride, corrupting colors and horizontal sampling.
-- Binary size baseline is about 99 KiB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
+- Binary size baseline is about 100 KiB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
 
 ### Live video recorder
 
@@ -127,7 +129,9 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 ### Adding a UI control to the native build
 - Define a unique `IDC_*` constant (current range 1001–1025).
 - Create the HWND in `CreateMainControls`.
-- Add layout in `LayoutMain`. The toolbar wraps when the window is narrow — verify wrapping behavior.
+- Add layout in `PlaceMainControls` through `LayoutControlWrapped` or `PlaceLayoutControl`, not `MoveWindow`: `LayoutMain` applies the whole pass as one `DeferWindowPos` batch. The toolbar wraps when the window is narrow — verify wrapping behavior.
+- `WM_SIZE` skips the relayout when the client size is unchanged (ShowWindow repeats the size `WM_CREATE` laid out). Call `LayoutMain` directly if a change needs a relayout at the same size.
+- The main window has `WS_CLIPCHILDREN`, so invalidating it does not repaint the controls. `LayoutMain` ends with `RedrawWindow(..., RDW_INVALIDATE | RDW_ALLCHILDREN)` because moved controls keep pixels copied from their old spot, which can include a sibling's paint; keep it. Controls must paint their own background: transparent children over `PaintMain` output would show stale pixels.
 - Wire up `WM_COMMAND` handling in `MainProc`.
 
 ### Updating the README

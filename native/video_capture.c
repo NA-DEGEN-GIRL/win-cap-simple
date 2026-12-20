@@ -259,6 +259,66 @@ static BOOL LoadRequiredProc(HMODULE module, const char *name, FARPROC *target)
     return *target != 0;
 }
 
+// The modules are never freed: devices cached in g_videoDeviceCache and g_dxgiCache can
+// outlive any single call. A racing first use only adds a module reference.
+static FARPROC volatile g_createDxgiFactory1Proc;
+static FARPROC volatile g_d3d11CreateDeviceProc;
+
+static FARPROC ResolveSystemProcOnce(FARPROC volatile *slot, const WCHAR *dll, const char *name)
+{
+    FARPROC proc = *slot;
+    HMODULE module;
+    if (proc)
+    {
+        return proc;
+    }
+    module = LoadLibraryExW(dll, 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    proc = module ? GetProcAddress(module, name) : 0;
+    if (proc)
+    {
+        *slot = proc;
+    }
+    return proc;
+}
+
+typedef HRESULT (WINAPI *CreateDXGIFactory1Proc)(REFIID, void **);
+
+HRESULT WINAPI LazyCreateDXGIFactory1(REFIID riid, void **factory)
+{
+    CreateDXGIFactory1Proc proc = (CreateDXGIFactory1Proc)ResolveSystemProcOnce(
+        &g_createDxgiFactory1Proc, L"dxgi.dll", "CreateDXGIFactory1");
+    if (!proc)
+    {
+        *factory = 0;
+        return E_FAIL;
+    }
+    return proc(riid, factory);
+}
+
+HRESULT WINAPI LazyD3D11CreateDevice(
+    IDXGIAdapter *adapter,
+    D3D_DRIVER_TYPE driverType,
+    HMODULE software,
+    UINT flags,
+    const D3D_FEATURE_LEVEL *featureLevels,
+    UINT featureLevelCount,
+    UINT sdkVersion,
+    ID3D11Device **device,
+    D3D_FEATURE_LEVEL *featureLevel,
+    ID3D11DeviceContext **context)
+{
+    PFN_D3D11_CREATE_DEVICE proc = (PFN_D3D11_CREATE_DEVICE)ResolveSystemProcOnce(
+        &g_d3d11CreateDeviceProc, L"d3d11.dll", "D3D11CreateDevice");
+    if (!proc)
+    {
+        if (device) *device = 0;
+        if (context) *context = 0;
+        return E_FAIL;
+    }
+    return proc(adapter, driverType, software, flags, featureLevels, featureLevelCount,
+        sdkVersion, device, featureLevel, context);
+}
+
 static void UnloadVideoRuntime(void)
 {
     VIDEO_RUNTIME *runtime = &g_videoRuntime;
@@ -360,7 +420,7 @@ static VIDEO_RECORD_ERROR EnsureVideoDevice(RECT target, RECT *outputBounds)
         return VIDEO_ERROR_INVALID_TARGET;
     }
 
-    result = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+    result = LazyCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
     if (FAILED(result))
     {
         return VIDEO_ERROR_D3D;
@@ -413,7 +473,7 @@ static VIDEO_RECORD_ERROR EnsureVideoDevice(RECT target, RECT *outputBounds)
     }
 
     ReleaseVideoDeviceCache();
-    result = D3D11CreateDevice(
+    result = LazyD3D11CreateDevice(
         (IDXGIAdapter *)adapter,
         D3D_DRIVER_TYPE_UNKNOWN,
         0,

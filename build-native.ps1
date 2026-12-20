@@ -52,7 +52,7 @@ if (-not (Test-Path -LiteralPath $icon)) {
 }
 
 $compileFlags = "/nologo /c /O1 /Os /Oi /GS- /GF /Gw /Gy"
-$command = "`"$vcvars`" >nul && rc /nologo /fo `"$resource`" `"$nativeResource`" && cl $compileFlags /Fo`"$nativeObject`" `"$native`" && cl $compileFlags /Fo`"$videoObject`" `"$video`" && link /nologo /OUT:`"$linkOutput`" `"$nativeObject`" `"$videoObject`" `"$resource`" kernel32.lib user32.lib gdi32.lib comdlg32.lib d3d11.lib dxgi.lib dxguid.lib uuid.lib mfuuid.lib /NODEFAULTLIB /ENTRY:wWinMainCRTStartup /OPT:REF /OPT:ICF /FILEALIGN:512 /SUBSYSTEM:WINDOWS"
+$command = "`"$vcvars`" >nul && rc /nologo /fo `"$resource`" `"$nativeResource`" && cl $compileFlags /Fo`"$nativeObject`" `"$native`" && cl $compileFlags /Fo`"$videoObject`" `"$video`" && link /nologo /OUT:`"$linkOutput`" `"$nativeObject`" `"$videoObject`" `"$resource`" kernel32.lib user32.lib gdi32.lib dxguid.lib uuid.lib mfuuid.lib /NODEFAULTLIB /ENTRY:wWinMainCRTStartup /OPT:REF /OPT:ICF /FILEALIGN:512 /SUBSYSTEM:WINDOWS"
 cmd.exe /d /c $command
 
 if ($LASTEXITCODE -ne 0) {

@@ -55,13 +55,8 @@ void *__cdecl memcpy(
     _In_reads_bytes_(size) const void *source,
     _In_ size_t size)
 {
-#pragma warning(suppress: 6001)
-    BYTE *dst = (BYTE *)destination;
-    const BYTE *src = (const BYTE *)source;
-    while (size--)
-    {
-        *dst++ = *src++;
-    }
+    // rep movsb: a byte loop here is inlined into every frame copy and runs 2-5x slower.
+    __movsb((PBYTE)destination, (const BYTE *)source, size);
     return destination;
 }
 
@@ -1507,6 +1502,27 @@ static void CopyCurrentImage(void)
     FreeBitmapImage(&flat);
 }
 
+typedef BOOL (WINAPI *GetSaveFileNameWProc)(LPOPENFILENAMEW);
+static GetSaveFileNameWProc g_getSaveFileNameW;
+
+// comdlg32.dll (and its shell32/shcore/shlwapi/comctl32 chain) loads on the first Save
+// instead of at process start. A load failure behaves like a canceled dialog.
+static BOOL ShowSaveFileDialog(OPENFILENAMEW *ofn)
+{
+    if (!g_getSaveFileNameW)
+    {
+        HMODULE comdlg32 = LoadLibraryExW(L"comdlg32.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        g_getSaveFileNameW = comdlg32
+            ? (GetSaveFileNameWProc)GetProcAddress(comdlg32, "GetSaveFileNameW")
+            : 0;
+        if (!g_getSaveFileNameW)
+        {
+            return FALSE;
+        }
+    }
+    return g_getSaveFileNameW(ofn);
+}
+
 static void SaveCurrentImage(void)
 {
     OPENFILENAMEW ofn;
@@ -1522,7 +1538,7 @@ static void SaveCurrentImage(void)
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = g_clipboardPng ? L"png" : L"bmp";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn))
+    if (!ShowSaveFileDialog(&ofn))
     {
         return;
     }
@@ -1693,7 +1709,7 @@ static void SaveCurrentVideo(void)
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"mp4";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
+    if (!ShowSaveFileDialog(&ofn)) return;
     if (CopyFileW(g_currentVideoPath, path, FALSE)) SetStatusText(L"Video saved.");
     else SetStatusText(L"Video save failed.");
 }
@@ -3415,7 +3431,7 @@ static BOOL CreateDxgiDuplicationForBounds(
         return TRUE;
     }
 
-    hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+    hr = LazyCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
     if (FAILED(hr))
     {
         return FALSE;
@@ -3434,7 +3450,7 @@ static BOOL CreateDxgiDuplicationForBounds(
                 RectsEqual(outputDesc.DesktopCoordinates, bounds) &&
                 outputDesc.Rotation == DXGI_MODE_ROTATION_IDENTITY)
             {
-                hr = D3D11CreateDevice(
+                hr = LazyD3D11CreateDevice(
                     (IDXGIAdapter *)adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
                     0,
@@ -4195,7 +4211,7 @@ static BOOL PromptBurstExportPath(HWND owner, BOOL mp4, WCHAR *path)
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = mp4 ? L"mp4" : L"gif";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    return GetSaveFileNameW(&ofn);
+    return ShowSaveFileDialog(&ofn);
 }
 
 static BOOL BuildBurstExportCommand(const BurstViewerState *state, BOOL mp4, const WCHAR *outputPath, WCHAR *command, int capacity)
@@ -4465,6 +4481,26 @@ static void OpenLatestBurstViewer(void)
     }
 }
 
+// Moves queued by the LayoutMain pass in progress; 0 moves each control immediately.
+static HDWP g_layoutBatch;
+static LONG g_layoutClientWidth = -1;
+static LONG g_layoutClientHeight = -1;
+
+static void PlaceLayoutControl(HWND control, int x, int y, int width, int height)
+{
+    if (!control)
+    {
+        // A control that failed to create. DeferWindowPos would fail without freeing the batch.
+        return;
+    }
+    if (g_layoutBatch)
+    {
+        g_layoutBatch = DeferWindowPos(g_layoutBatch, control, 0, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
+    MoveWindow(control, x, y, width, height, TRUE);
+}
+
 static void LayoutControlWrapped(HWND control, int *x, int *y, int width, int height, int clientRight)
 {
     int rightLimit = clientRight - 8;
@@ -4473,17 +4509,15 @@ static void LayoutControlWrapped(HWND control, int *x, int *y, int width, int he
         *x = 8;
         *y += 34;
     }
-    MoveWindow(control, *x, *y, width, height, TRUE);
+    PlaceLayoutControl(control, *x, *y, width, height);
     *x += width + 6;
 }
 
-static void LayoutMain(HWND hwnd)
+static void PlaceMainControls(RECT client)
 {
-    RECT client;
     int y = 8;
     int x = 8;
     int statusWidth;
-    GetClientRect(hwnd, &client);
     LayoutControlWrapped(g_controls[IDC_NEW - 1000], &x, &y, 92, 28, client.right);
     LayoutControlWrapped(g_controls[IDC_MODE - 1000], &x, &y, 112, 220, client.right);
     LayoutControlWrapped(g_controls[IDC_DISPLAY - 1000], &x, &y, 154, 220, client.right);
@@ -4514,8 +4548,33 @@ static void LayoutMain(HWND hwnd)
     {
         statusWidth = 1;
     }
-    MoveWindow(g_controls[IDC_STATUS - 1000], 8, client.bottom - 24, statusWidth, 20, TRUE);
-    InvalidateRect(hwnd, 0, FALSE);
+    PlaceLayoutControl(g_controls[IDC_STATUS - 1000], 8, client.bottom - 24, statusWidth, 20);
+}
+
+static void LayoutMain(HWND hwnd)
+{
+    RECT client;
+    BOOL batched;
+    GetClientRect(hwnd, &client);
+    // One batched move repaints the toolbar once instead of once per control.
+    g_layoutBatch = BeginDeferWindowPos(ARRAYSIZE(g_controls));
+    batched = g_layoutBatch != 0;
+    PlaceMainControls(client);
+    if (batched && (!g_layoutBatch || !EndDeferWindowPos(g_layoutBatch)))
+    {
+        // DeferWindowPos returns 0 on failure, dropping the moves queued so far, and a failed
+        // EndDeferWindowPos may apply only some of them: replay the pass with MoveWindow.
+        g_layoutBatch = 0;
+        PlaceMainControls(client);
+    }
+    g_layoutBatch = 0;
+    g_layoutClientWidth = client.right;
+    g_layoutClientHeight = client.bottom;
+    // Under WS_CLIPCHILDREN the main-window invalidation no longer reaches the controls. A moved
+    // control keeps the pixels copied from its old spot, which can include a sibling's paint (the
+    // status line overlaps the toolbar in a small window), so repaint them all. Hidden windows
+    // ignore this, so the WM_CREATE layout adds no startup work.
+    RedrawWindow(hwnd, 0, 0, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 static void AddComboItem(HWND combo, const WCHAR *text)
@@ -4725,8 +4784,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         LayoutMain(hwnd);
         return 0;
     case WM_SIZE:
-        LayoutMain(hwnd);
-        InvalidateRect(hwnd, 0, FALSE);
+        // Skip same-size relayouts: the first WM_SIZE, sent by ShowWindow, repeats WM_CREATE's size.
+        if (LOWORD(lParam) != g_layoutClientWidth || HIWORD(lParam) != g_layoutClientHeight)
+        {
+            LayoutMain(hwnd);
+        }
         return 0;
     case WM_COMMAND:
         if (LOWORD(wParam) == IDC_NEW)
@@ -5230,7 +5292,9 @@ int WINAPI wWinMain(
         return RunSelfTest();
     }
     RegisterWindowClasses();
-    hwnd = CreateWindowExW(0, APP_CLASS, L"WinCap Native", WS_OVERLAPPEDWINDOW,
+    // WS_CLIPCHILDREN: PaintMain blits the whole client, which would otherwise draw over the
+    // toolbar until each control repaints, and every main-window invalidation repaints them all.
+    hwnd = CreateWindowExW(0, APP_CLASS, L"WinCap Native", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1040, 720, 0, 0, instance, 0);
     if (!hwnd)
     {

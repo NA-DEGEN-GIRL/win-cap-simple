@@ -83,4 +83,21 @@ BOOL VideoRecorder_VerifyOutput(const VIDEO_RECORD_RESULT *recording, BOOL requi
 const WCHAR *VideoRecorder_GetErrorText(VIDEO_RECORD_ERROR error);
 void VideoRecorder_FreeResult(VIDEO_RECORD_RESULT *result);
 
+#if defined(__d3d11_h__)
+// d3d11.dll and dxgi.dll are resolved from System32 on first use (see video_capture.c), so
+// they are not static imports and a normal launch does not load them.
+HRESULT WINAPI LazyCreateDXGIFactory1(REFIID riid, void **factory);
+HRESULT WINAPI LazyD3D11CreateDevice(
+    IDXGIAdapter *adapter,
+    D3D_DRIVER_TYPE driverType,
+    HMODULE software,
+    UINT flags,
+    const D3D_FEATURE_LEVEL *featureLevels,
+    UINT featureLevelCount,
+    UINT sdkVersion,
+    ID3D11Device **device,
+    D3D_FEATURE_LEVEL *featureLevel,
+    ID3D11DeviceContext **context);
+#endif
+
 #endif
