@@ -59,7 +59,7 @@ Exit code `0` means pass. The DXGI test runs Display Burst twice. Video tests cr
 - Import table is only `kernel32`, `user32`, `gdi32`. Use `ShowSaveFileDialog` (comdlg32) and `LazyCreateDXGIFactory1`/`LazyD3D11CreateDevice` (`video_capture.c`, dxgi/d3d11); they resolve on first use. Do not add import libraries to `build-native.ps1`: each statically imported DLL loads with its dependency chain on every launch (comdlg32/d3d11/dxgi cost nine modules and about 1.7 MB of working set).
 - Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add startup-time codec imports or bundled codecs.
 - PNG encoding must request `GUID_WICPixelFormat32bppBGRA`, force DIB alpha bytes to `0xFF`, and reject any format renegotiation. `32bppBGR` can silently negotiate to 24bpp BGR while the source retains a four-byte stride, corrupting colors and horizontal sampling.
-- Binary size baseline is about 100 KiB and must stay below 192 KiB. Verify after touching `build-native.ps1` flags. Current flags: `/O1 /Os /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
+- Binary size baseline is about 100 KiB and must stay below 192 KiB. Heavy flags (`/Zi`, `/RTC*`, `/MD*`) balloon it; verify after touching `build-native.ps1` flags. Current flags: `/O1 /Os /Oi /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
 
 ### Live video recorder
 
@@ -129,7 +129,7 @@ Bilingual (Korean + English) with parallel sections. Update both languages — d
 - **Windows Graphics Capture (WGC)**: not used. WinRT interop in `/NODEFAULTLIB` C is heavy; the win is window-mode correctness, not speed. If pursued, do it in the R2R build via `Windows.SDK.Contracts`.
 - **DXGI burst for window/rectangle modes**: not implemented. Display Burst is accelerated; live video has its own Rectangle ROI and Display DXGI path.
 - **Frame-skip / delta detection**: not implemented. Candidate next step if burst storage becomes an issue.
-- **Tray-resident / pre-warm mode**: noted in README as the strongest cold-start option but not built.
+- **Tray-resident / pre-warm mode**: the strongest cold-start option, but not built.
 - **WM_DISPLAYCHANGE handler**: not implemented. Bounds changes invalidate naturally, and video duplication/device failures discard the cache for the next recording.
 
 ## Communication

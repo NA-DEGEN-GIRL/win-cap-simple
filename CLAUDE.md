@@ -72,7 +72,7 @@ Exit code `0` means pass. `--self-test-dxgi` runs display burst twice in one pro
 - The import table is only `kernel32`, `user32`, and `gdi32`. Use `ShowSaveFileDialog` for comdlg32 and `LazyCreateDXGIFactory1`/`LazyD3D11CreateDevice` (`video_capture.c`) for dxgi/d3d11; they resolve on first use. Do not add import libraries to `build-native.ps1`: every statically imported DLL and its dependency chain loads on each launch (comdlg32/d3d11/dxgi added nine modules and about 1.7 MB of working set).
 - Native Burst frames stay BMP. Single-image Save follows `Format: PNG/BMP`; PNG Copy/Save uses Windows Imaging Component loaded dynamically only on demand. Do not add a startup-time codec import or a bundled codec.
 - PNG encoding must request `GUID_WICPixelFormat32bppBGRA`, force DIB alpha bytes to `0xFF`, and reject any format renegotiation. Requesting `32bppBGR` lets the PNG encoder silently select 24bpp BGR while retaining a four-byte source stride, corrupting colors and horizontal sampling.
-- Binary size baseline is about 100 KiB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`.
+- Binary size baseline is about 100 KiB with live recording and must remain below 192 KiB. Heavy compiler flags (`/Zi`, `/RTC*`, `/MD*`) will balloon this — verify after touching `build-native.ps1`. Current flags: `/O1 /Os /Oi /GS- /GF /Gw /Gy /NODEFAULTLIB /OPT:REF /OPT:ICF /FILEALIGN:512`.
 
 ### Live video recorder
 
@@ -142,7 +142,7 @@ README is bilingual (Korean + English) with parallel sections. When editing, upd
 - **Windows Graphics Capture (WGC)**: not used. WinRT interop in `/NODEFAULTLIB` C is expensive (HSTRING, IInspectable, async handlers, ~500–800 LOC of glue). The real win would be window-mode correctness (occluded windows, hardware overlays) — not speed. If pursuing, do it in the R2R build via `Windows.SDK.Contracts` projection, not native.
 - **DXGI burst for window/rectangle modes**: not implemented. Display Burst is accelerated; live video separately supports Rectangle ROI and Display targets through DXGI.
 - **Frame-skip / delta detection**: not implemented. Reasonable next step if burst storage becomes an issue (xxhash 4×4 downsample compare).
-- **Tray-resident / pre-warm mode**: explicitly called out in README as the strongest cold-start option but not implemented. Architecturally larger than any capture-path optimization.
+- **Tray-resident / pre-warm mode**: the strongest cold-start option, but not implemented. Architecturally larger than any capture-path optimization.
 - **WM_DISPLAYCHANGE handler**: not implemented. Bounds changes invalidate caches naturally; duplication/device failures explicitly discard the video cache for the next recording.
 
 ## Bilingual user communication

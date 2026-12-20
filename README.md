@@ -133,7 +133,7 @@ Burst 프레임:
 - 실시간 녹화는 네이티브 빌드의 Rectangle 및 Display 모드만 지원합니다.
 - Rectangle 녹화 영역은 한 디스플레이 안에 있어야 합니다.
 - 회전된 디스플레이, HDR 정확 색상 관리, 여러 디스플레이에 걸친 영역은 1차 녹화 범위에서 제외됩니다.
-- Window/Freeform 동영상 녹화, 마이크, 일시정지는 아직 지원하지 않습니다.
+- Window/Freeform 동영상 녹화, 마이크, 일시정지, 녹화 길이 지정은 아직 지원하지 않습니다.
 - 출력은 SDR 8-bit 4:2:0 H.264 Main MP4이며 오디오는 AAC-LC입니다.
 - 컨트롤러 캡처 제외는 Windows 10 2004 이상의 `WDA_EXCLUDEFROMCAPTURE`에 의존합니다.
 - MP4 파일 붙여넣기는 대상 앱이 `CF_HDROP`을 지원해야 합니다.
